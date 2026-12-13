@@ -1,0 +1,2879 @@
+-- ============================================================================
+-- Практическая работа по обработке данных в БД «FurnitureStore»
+-- ЧАСТЬ 2. Занятия 7-15 (задания 7.1 - 15.15)
+-- СУБД: Microsoft SQL Server (T-SQL), SSMS
+-- Предполагается, что скрипт части 1 уже выполнен (база и объекты созданы).
+-- ============================================================================
+
+USE FurnitureStore;
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 7. Оконные (аналитические) функции
+-- ============================================================================
+
+-- 7.1. Нумерация товаров внутри категории по убыванию цены.
+SELECT
+    category_id,
+    id,
+    name,
+    price,
+    ROW_NUMBER() OVER (PARTITION BY category_id ORDER BY price DESC) AS rn
+FROM Products
+ORDER BY category_id, rn;
+GO
+
+-- 7.2. Ранжирование товаров по цене (RANK и DENSE_RANK).
+SELECT
+    id,
+    name,
+    price,
+    RANK()       OVER (ORDER BY price DESC) AS rnk,
+    DENSE_RANK() OVER (ORDER BY price DESC) AS dense_rnk
+FROM Products
+ORDER BY price DESC;
+GO
+
+-- 7.3. Скользящий итог продаж по датам.
+SELECT
+    order_date,
+    total_amount,
+    SUM(total_amount) OVER (ORDER BY order_date
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total
+FROM Orders
+ORDER BY order_date;
+GO
+
+-- 7.4. NTILE: разбиение товаров на 4 ценовые группы.
+SELECT
+    id,
+    name,
+    price,
+    NTILE(4) OVER (ORDER BY price DESC) AS price_quartile
+FROM Products
+ORDER BY price DESC;
+GO
+
+-- 7.5. LAG: цена предыдущего товара в той же категории и разница.
+SELECT
+    category_id,
+    id,
+    name,
+    price,
+    LAG(price) OVER (PARTITION BY category_id ORDER BY price) AS prev_price,
+    price - LAG(price) OVER (PARTITION BY category_id ORDER BY price) AS price_diff
+FROM Products
+ORDER BY category_id, price;
+GO
+
+-- 7.6. LEAD: дата следующего заказа того же клиента.
+SELECT
+    customer_id,
+    order_number,
+    order_date,
+    LEAD(order_date) OVER (PARTITION BY customer_id ORDER BY order_date) AS next_order_date
+FROM Orders
+ORDER BY customer_id, order_date;
+GO
+
+-- 7.7. FIRST_VALUE / LAST_VALUE: максимум и минимум цены в категории.
+--     Для LAST_VALUE нужен полный фрейм окна, иначе берётся только
+--     текущая строка (значение по умолчанию — RANGE ... CURRENT ROW).
+SELECT
+    category_id,
+    id,
+    name,
+    price,
+    FIRST_VALUE(price) OVER (PARTITION BY category_id ORDER BY price DESC) AS max_price,
+    LAST_VALUE(price)  OVER (PARTITION BY category_id ORDER BY price DESC
+                             ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS min_price
+FROM Products
+ORDER BY category_id, price DESC;
+GO
+
+-- 7.8. Доля позиции заказа в выручке её категории.
+SELECT
+    oi.id,
+    oi.order_id,
+    p.category_id,
+    oi.total_price,
+    SUM(oi.total_price) OVER (PARTITION BY p.category_id) AS category_total,
+    SUM(oi.total_price) OVER ()                           AS grand_total,
+    CAST(oi.total_price * 100.0
+         / NULLIF(SUM(oi.total_price) OVER (PARTITION BY p.category_id), 0)
+         AS DECIMAL(10,2)) AS pct_in_category
+FROM Order_Items oi
+INNER JOIN Products p ON p.id = oi.product_id
+ORDER BY p.category_id, oi.id;
+GO
+
+-- 7.9. Топ-3 товара в каждой категории по цене (ROW_NUMBER + CTE).
+WITH Ranked AS (
+    SELECT
+        category_id,
+        id,
+        name,
+        price,
+        ROW_NUMBER() OVER (PARTITION BY category_id ORDER BY price DESC) AS rn
+    FROM Products
+)
+SELECT *
+FROM Ranked
+WHERE rn <= 3
+ORDER BY category_id, rn;
+GO
+
+-- 7.10. Средняя цена по категории рядом с каждой строкой.
+SELECT
+    id,
+    name,
+    category_id,
+    price,
+    AVG(price) OVER (PARTITION BY category_id) AS avg_category_price
+FROM Products
+ORDER BY category_id, id;
+GO
+
+-- 7.11. Разница между ценой товара и средней по категории.
+SELECT
+    id,
+    name,
+    category_id,
+    price,
+    price - AVG(price) OVER (PARTITION BY category_id) AS diff_from_avg
+FROM Products
+ORDER BY category_id, id;
+GO
+
+-- 7.12. Накопительное количество заказов по клиентам.
+SELECT
+    customer_id,
+    order_number,
+    order_date,
+    COUNT(*) OVER (PARTITION BY customer_id ORDER BY order_date
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_orders
+FROM Orders
+ORDER BY customer_id, order_date;
+GO
+
+-- 7.13. Ранжирование клиентов по сумме заказов.
+WITH CustomerTotals AS (
+    SELECT
+        customer_id,
+        SUM(total_amount) AS total_sum
+    FROM Orders
+    GROUP BY customer_id
+)
+SELECT
+    c.id,
+    c.first_name,
+    c.last_name,
+    ISNULL(ct.total_sum, 0) AS total_sum,
+    RANK() OVER (ORDER BY ISNULL(ct.total_sum, 0) DESC) AS rnk
+FROM Customers c
+LEFT JOIN CustomerTotals ct ON ct.customer_id = c.id
+ORDER BY rnk;
+GO
+
+-- 7.14. PERCENT_RANK и CUME_DIST по цене.
+--     PERCENT_RANK — доля строк дешевле текущей (0..1),
+--     CUME_DIST — доля строк со значением <= текущего.
+SELECT
+    id,
+    name,
+    price,
+    PERCENT_RANK() OVER (ORDER BY price) AS percent_rank,
+    CUME_DIST()    OVER (ORDER BY price) AS cume_dist
+FROM Products
+ORDER BY price;
+GO
+
+-- 7.15. Отчёт: товар — категория — ранг в категории — общий ранг.
+WITH Ranked AS (
+    SELECT
+        p.id,
+        p.name,
+        p.category_id,
+        c.name AS category_name,
+        p.price,
+        ROW_NUMBER() OVER (PARTITION BY p.category_id ORDER BY p.price DESC) AS rn_category,
+        RANK()       OVER (ORDER BY p.price DESC)                           AS rn_overall
+    FROM Products p
+    INNER JOIN Categories c ON c.id = p.category_id
+)
+SELECT *
+FROM Ranked
+ORDER BY category_id, rn_category;
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 8. Рекурсивные CTE и расширенные конструкции WITH
+-- ============================================================================
+
+-- 8.1. Иерархия категорий (рекурсивный CTE).
+WITH CategoryTree AS (
+    SELECT
+        id,
+        name,
+        parent_id,
+        1 AS level,
+        CAST(name AS NVARCHAR(500)) AS path
+    FROM Categories
+    WHERE parent_id IS NULL
+    UNION ALL
+    SELECT
+        c.id,
+        c.name,
+        c.parent_id,
+        ct.level + 1,
+        CAST(ct.path + N' → ' + c.name AS NVARCHAR(500))
+    FROM Categories c
+    INNER JOIN CategoryTree ct ON c.parent_id = ct.id
+)
+SELECT *
+FROM CategoryTree
+ORDER BY path
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.2. Все потомки категории с id = 1.
+WITH Descendants AS (
+    SELECT id, name, parent_id
+    FROM Categories
+    WHERE id = 1
+    UNION ALL
+    SELECT c.id, c.name, c.parent_id
+    FROM Categories c
+    INNER JOIN Descendants d ON c.parent_id = d.id
+)
+SELECT *
+FROM Descendants
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.3. Путь от категории 11 до корня (снизу вверх).
+WITH UpPath AS (
+    SELECT
+        id,
+        name,
+        parent_id,
+        CAST(name AS NVARCHAR(500)) AS path,
+        1 AS lvl
+    FROM Categories
+    WHERE id = 11
+    UNION ALL
+    SELECT
+        c.id,
+        c.name,
+        c.parent_id,
+        CAST(c.name + N' → ' + up.path AS NVARCHAR(500)),
+        up.lvl + 1
+    FROM Categories c
+    INNER JOIN UpPath up ON up.parent_id = c.id
+)
+SELECT *
+FROM UpPath
+ORDER BY lvl
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.4. Суммарное количество товаров во всех потомках каждой категории.
+--     Tree связывает каждую категорию с её корнем, поэтому GROUP BY root_id
+--     суммирует товары по всему поддереву (включая саму категорию).
+WITH Tree AS (
+    SELECT id AS root_id, id AS cat_id
+    FROM Categories
+    UNION ALL
+    SELECT t.root_id, c.id
+    FROM Categories c
+    INNER JOIN Tree t ON c.parent_id = t.cat_id
+)
+SELECT
+    c.id,
+    c.name,
+    COUNT(p.id) AS products_in_subtree
+FROM Categories c
+INNER JOIN Tree t        ON t.root_id = c.id
+LEFT JOIN Products p     ON p.category_id = t.cat_id
+GROUP BY c.id, c.name
+ORDER BY c.id
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.5. Глубина (уровень) каждой категории.
+WITH Tree AS (
+    SELECT id, name, parent_id, 1 AS level
+    FROM Categories
+    WHERE parent_id IS NULL
+    UNION ALL
+    SELECT c.id, c.name, c.parent_id, t.level + 1
+    FROM Categories c
+    INNER JOIN Tree t ON c.parent_id = t.id
+)
+SELECT id, name, parent_id, level
+FROM Tree
+ORDER BY level, name
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.6. Категории без потомков (листья).
+SELECT c.id, c.name
+FROM Categories c
+WHERE NOT EXISTS (
+    SELECT 1 FROM Categories ch WHERE ch.parent_id = c.id
+)
+ORDER BY c.name;
+GO
+
+-- 8.7. Дерево подчинения сотрудников.
+--     В таблице Employees нет поля manager_id, поэтому добавляем его
+--     (идемпотентно) и задаём пример иерархии: все, кроме сотрудника 1,
+--     подчиняются сотруднику 1.
+IF COL_LENGTH(N'dbo.Employees', N'manager_id') IS NULL
+    ALTER TABLE dbo.Employees ADD manager_id INT NULL;
+GO
+
+UPDATE Employees SET manager_id = 1 WHERE id <> 1;
+UPDATE Employees SET manager_id = NULL WHERE id = 1;
+GO
+
+WITH EmployeeTree AS (
+    SELECT
+        id,
+        first_name,
+        last_name,
+        position,
+        manager_id,
+        1 AS level,
+        CAST(first_name + N' ' + last_name AS NVARCHAR(500)) AS path
+    FROM Employees
+    WHERE manager_id IS NULL
+    UNION ALL
+    SELECT
+        e.id,
+        e.first_name,
+        e.last_name,
+        e.position,
+        e.manager_id,
+        et.level + 1,
+        CAST(et.path + N' → ' + e.first_name + N' ' + e.last_name AS NVARCHAR(500))
+    FROM Employees e
+    INNER JOIN EmployeeTree et ON e.manager_id = et.id
+)
+SELECT *
+FROM EmployeeTree
+ORDER BY path
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.8. Все даты марта 2024 и дни без заказов.
+WITH DateSeq AS (
+    SELECT CAST('2024-03-01' AS DATE) AS d
+    UNION ALL
+    SELECT DATEADD(DAY, 1, d)
+    FROM DateSeq
+    WHERE d < '2024-03-31'
+)
+SELECT d AS day_without_orders
+FROM DateSeq
+WHERE NOT EXISTS (
+    SELECT 1 FROM Orders o WHERE CAST(o.order_date AS DATE) = d
+)
+ORDER BY d
+OPTION (MAXRECURSION 40);
+GO
+
+-- 8.9. Числа от 1 до 100: количество, сумма, чётные/нечётные.
+WITH Numbers AS (
+    SELECT 1 AS n
+    UNION ALL
+    SELECT n + 1 FROM Numbers WHERE n < 100
+)
+SELECT
+    COUNT(*) AS numbers_count,
+    SUM(n)   AS total_sum,
+    SUM(CASE WHEN n % 2 = 0 THEN 1 ELSE 0 END) AS even_count,
+    SUM(CASE WHEN n % 2 = 1 THEN 1 ELSE 0 END) AS odd_count
+FROM Numbers
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.10. Выручка по корневым категориям с учётом всех потомков.
+WITH Tree AS (
+    SELECT id AS root_id, id AS cat_id
+    FROM Categories
+    UNION ALL
+    SELECT t.root_id, c.id
+    FROM Categories c
+    INNER JOIN Tree t ON c.parent_id = t.cat_id
+)
+SELECT
+    rc.id,
+    rc.name,
+    SUM(oi.total_price) AS revenue
+FROM Categories rc
+INNER JOIN Tree t        ON t.root_id = rc.id
+INNER JOIN Products p    ON p.category_id = t.cat_id
+INNER JOIN Order_Items oi ON oi.product_id = p.id
+GROUP BY rc.id, rc.name
+ORDER BY revenue DESC
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.11. Ограничение MAXRECURSION.
+--     Если рекурсия превышает 100 итераций (по умолчанию), SQL Server
+--     возвращает ошибку 530 «The statement terminated. The maximum
+--     recursion 100 has been exhausted...». Пример, который её вызовет:
+--
+--     WITH BigSeq AS (
+--         SELECT 1 AS n
+--         UNION ALL
+--         SELECT n + 1 FROM BigSeq WHERE n < 200
+--     )
+--     SELECT COUNT(*) FROM BigSeq;   -- ошибка 530 без OPTION (MAXRECURSION 0/200)
+--
+--     Лечится OPTION (MAXRECURSION 0) — без ограничения (осторожно!)
+--     или конкретным числом, большим глубины рекурсии.
+GO
+
+-- 8.12. Иерархия категорий с OPTION (MAXRECURSION 0).
+--     Безопасно, когда дерево гарантированно не содержит циклов
+--     и его глубина заведомо конечна.
+WITH CategoryTree AS (
+    SELECT id, name, parent_id, 1 AS level, CAST(name AS NVARCHAR(500)) AS path
+    FROM Categories
+    WHERE parent_id IS NULL
+    UNION ALL
+    SELECT c.id, c.name, c.parent_id, ct.level + 1,
+           CAST(ct.path + N' → ' + c.name AS NVARCHAR(500))
+    FROM Categories c
+    INNER JOIN CategoryTree ct ON c.parent_id = ct.id
+)
+SELECT *
+FROM CategoryTree
+ORDER BY path
+OPTION (MAXRECURSION 0);
+GO
+
+-- 8.13. Самый дорогой товар каждой корневой категории (с учётом дерева).
+WITH Tree AS (
+    SELECT id AS root_id, id AS cat_id
+    FROM Categories
+    UNION ALL
+    SELECT t.root_id, c.id
+    FROM Categories c
+    INNER JOIN Tree t ON c.parent_id = t.cat_id
+),
+Ranked AS (
+    SELECT
+        t.root_id,
+        p.id,
+        p.name,
+        p.price,
+        ROW_NUMBER() OVER (PARTITION BY t.root_id ORDER BY p.price DESC) AS rn
+    FROM Tree t
+    INNER JOIN Products p ON p.category_id = t.cat_id
+)
+SELECT
+    rc.name AS root_category,
+    r.name  AS product_name,
+    r.price
+FROM Ranked r
+INNER JOIN Categories rc ON rc.id = r.root_id
+WHERE r.rn = 1
+ORDER BY rc.name
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.14. Категории, в которых нет товаров ни в одном потомке.
+WITH Tree AS (
+    SELECT id AS root_id, id AS cat_id
+    FROM Categories
+    UNION ALL
+    SELECT t.root_id, c.id
+    FROM Categories c
+    INNER JOIN Tree t ON c.parent_id = t.cat_id
+)
+SELECT c.id, c.name
+FROM Categories c
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM Tree t
+    INNER JOIN Products p ON p.category_id = t.cat_id
+    WHERE t.root_id = c.id
+)
+ORDER BY c.name
+OPTION (MAXRECURSION 100);
+GO
+
+-- 8.15. Та же задача 8.4 через WHILE + временную таблицу (для сравнения).
+--     CTE читаемее (декларативно), WHILE обычно медленнее на больших деревьях,
+--     но позволяет выполнять пошаговую логику и легче отлаживается.
+IF OBJECT_ID(N'tempdb..#Tree') IS NOT NULL DROP TABLE #Tree;
+
+CREATE TABLE #Tree (root_id INT NOT NULL, cat_id INT NOT NULL);
+
+INSERT INTO #Tree (root_id, cat_id)
+SELECT id, id FROM Categories;
+
+WHILE @@ROWCOUNT > 0
+BEGIN
+    INSERT INTO #Tree (root_id, cat_id)
+    SELECT t.root_id, c.id
+    FROM Categories c
+    INNER JOIN #Tree t ON c.parent_id = t.cat_id
+    WHERE NOT EXISTS (
+        SELECT 1 FROM #Tree x
+        WHERE x.root_id = t.root_id AND x.cat_id = c.id
+    );
+END;
+
+SELECT
+    c.id,
+    c.name,
+    COUNT(p.id) AS products_in_subtree
+FROM Categories c
+INNER JOIN #Tree t    ON t.root_id = c.id
+LEFT JOIN Products p  ON p.category_id = t.cat_id
+GROUP BY c.id, c.name
+ORDER BY c.id;
+
+DROP TABLE #Tree;
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 9. Хранимые процедуры и пользовательские функции
+-- ============================================================================
+
+-- 9.1. Процедура: товары категории.
+CREATE OR ALTER PROCEDURE dbo.GetProductsByCategory
+    @CategoryId INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT id, name, price, is_active
+    FROM Products
+    WHERE category_id = @CategoryId
+    ORDER BY price DESC;
+END;
+GO
+
+EXEC dbo.GetProductsByCategory @CategoryId = 6;
+GO
+
+-- 9.2. Процедура с OUTPUT-параметрами: сумма и количество заказов клиента.
+CREATE OR ALTER PROCEDURE dbo.GetCustomerTotal
+    @CustomerId  INT,
+    @Total       DECIMAL(10,2) OUTPUT,
+    @OrdersCount INT OUTPUT
+AS
+BEGIN
+    SELECT
+        @Total       = ISNULL(SUM(total_amount), 0),
+        @OrdersCount = COUNT(*)
+    FROM Orders
+    WHERE customer_id = @CustomerId;
+END;
+GO
+
+DECLARE @sum DECIMAL(10,2), @cnt INT;
+EXEC dbo.GetCustomerTotal @CustomerId = 5, @Total = @sum OUTPUT, @OrdersCount = @cnt OUTPUT;
+SELECT @sum AS total_sum, @cnt AS orders_count;
+GO
+
+-- 9.3. Скалярная функция: скидка на товар.
+CREATE OR ALTER FUNCTION dbo.GetDiscount(@Price DECIMAL(10,2))
+RETURNS DECIMAL(5,2)
+AS
+BEGIN
+    DECLARE @Discount DECIMAL(5,2);
+    SET @Discount = CASE
+        WHEN @Price >= 50000 THEN 15.00
+        WHEN @Price >= 30000 THEN 10.00
+        WHEN @Price >= 10000 THEN 5.00
+        ELSE 0.00
+    END;
+    RETURN @Discount;
+END;
+GO
+
+SELECT id, name, price, dbo.GetDiscount(price) AS discount_percent
+FROM Products
+ORDER BY price DESC;
+GO
+
+-- 9.4. Процедура AddCustomer с проверкой уникальности email.
+CREATE OR ALTER PROCEDURE dbo.AddCustomer
+    @FirstName NVARCHAR(100),
+    @LastName  NVARCHAR(100),
+    @Email     NVARCHAR(100),
+    @Phone     NVARCHAR(20)  = NULL,
+    @Address   NVARCHAR(MAX) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF EXISTS (SELECT 1 FROM dbo.Customers WHERE email = @Email)
+        THROW 50001, N'Клиент с таким email уже существует', 1;
+
+    INSERT INTO dbo.Customers (first_name, last_name, email, phone, address,
+                               registration_date, loyalty_points)
+    VALUES (@FirstName, @LastName, @Email, @Phone, @Address,
+            CAST(SYSDATETIME() AS DATE), 0);
+
+    SELECT CAST(SCOPE_IDENTITY() AS INT) AS new_customer_id;
+END;
+GO
+
+EXEC dbo.AddCustomer
+    @FirstName = N'Пётр',
+    @LastName  = N'Новый',
+    @Email     = N'petr.new@example.com',
+    @Phone     = N'+79005550001';
+GO
+
+-- 9.5. Процедура CreateOrder: заказ + позиция в транзакции.
+CREATE OR ALTER PROCEDURE dbo.CreateOrder
+    @CustomerId INT,
+    @ProductId  INT,
+    @Quantity   INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Customers WHERE id = @CustomerId)
+        THROW 50002, N'Клиент не найден', 1;
+
+    DECLARE @Price DECIMAL(10,2);
+
+    SELECT @Price = price
+    FROM dbo.Products
+    WHERE id = @ProductId AND is_active = 1;
+
+    IF @Price IS NULL
+        THROW 50003, N'Товар не найден или неактивен', 1;
+
+    IF @Quantity IS NULL OR @Quantity <= 0
+        THROW 50004, N'Количество должно быть больше нуля', 1;
+
+    DECLARE @OrderId INT;
+    DECLARE @OrderNumber NVARCHAR(20) = N'ORD-' + FORMAT(SYSDATETIME(), N'yyyyMMddHHmmss');
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+            INSERT INTO dbo.Orders (order_number, customer_id, order_date, delivery_address,
+                                    status, total_amount, payment_method, payment_status)
+            VALUES (@OrderNumber, @CustomerId, SYSDATETIME(), N'Адрес клиента',
+                    N'новый', @Price * @Quantity, N'карта', N'не оплачен');
+
+            SET @OrderId = SCOPE_IDENTITY();
+
+            INSERT INTO dbo.Order_Items (order_id, product_id, quantity, unit_price,
+                                         discount_percent, total_price)
+            VALUES (@OrderId, @ProductId, @Quantity, @Price, 0, @Price * @Quantity);
+
+        COMMIT;
+
+        SELECT @OrderId AS order_id, @OrderNumber AS order_number;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK;
+        THROW;
+    END CATCH;
+END;
+GO
+
+EXEC dbo.CreateOrder @CustomerId = 2, @ProductId = 7, @Quantity = 1;
+GO
+
+-- 9.6. Inline-табличная функция: товары категории.
+CREATE OR ALTER FUNCTION dbo.fn_ProductsByCategory(@CategoryId INT)
+RETURNS TABLE
+AS
+RETURN
+(
+    SELECT id, name, price, is_active
+    FROM dbo.Products
+    WHERE category_id = @CategoryId
+);
+GO
+
+SELECT *
+FROM dbo.fn_ProductsByCategory(6);
+GO
+
+-- 9.7. Многооператорная табличная функция: сводка по клиенту.
+CREATE OR ALTER FUNCTION dbo.fn_CustomerSummary(@CustomerId INT)
+RETURNS @t TABLE (
+    customer_id  INT,
+    orders_count INT,
+    total_sum    DECIMAL(12,2),
+    avg_check    DECIMAL(12,2)
+)
+AS
+BEGIN
+    INSERT INTO @t (customer_id, orders_count, total_sum, avg_check)
+    SELECT
+        @CustomerId,
+        COUNT(*),
+        ISNULL(SUM(total_amount), 0),
+        ISNULL(AVG(total_amount), 0)
+    FROM dbo.Orders
+    WHERE customer_id = @CustomerId;
+
+    RETURN;
+END;
+GO
+
+SELECT * FROM dbo.fn_CustomerSummary(5);
+GO
+
+-- 9.8. Процедура с параметром по умолчанию.
+CREATE OR ALTER PROCEDURE dbo.GetOrdersByStatus
+    @Status NVARCHAR(30) = N'новый'
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT id, order_number, order_date, status, total_amount
+    FROM dbo.Orders
+    WHERE status = @Status
+    ORDER BY order_date;
+END;
+GO
+
+EXEC dbo.GetOrdersByStatus;                 -- по умолчанию «новый»
+EXEC dbo.GetOrdersByStatus @Status = N'доставлен';
+GO
+
+-- 9.9. Процедура обновления цены с логированием.
+IF OBJECT_ID(N'dbo.PriceLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.PriceLog (
+        log_id     INT IDENTITY(1,1) PRIMARY KEY,
+        product_id INT NOT NULL,
+        old_price  DECIMAL(10,2) NULL,
+        new_price  DECIMAL(10,2) NULL,
+        changed_at DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+        changed_by NVARCHAR(100) NOT NULL DEFAULT SUSER_SNAME()
+    );
+END;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.UpdateProductPrice
+    @ProductId INT,
+    @NewPrice  DECIMAL(10,2)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @NewPrice IS NULL OR @NewPrice <= 0
+        THROW 50005, N'Цена должна быть положительной', 1;
+
+    DECLARE @OldPrice DECIMAL(10,2);
+
+    SELECT @OldPrice = price FROM dbo.Products WHERE id = @ProductId;
+
+    IF @OldPrice IS NULL
+        THROW 50006, N'Товар не найден', 1;
+
+    UPDATE dbo.Products SET price = @NewPrice WHERE id = @ProductId;
+
+    INSERT INTO dbo.PriceLog (product_id, old_price, new_price)
+    VALUES (@ProductId, @OldPrice, @NewPrice);
+
+    SELECT @ProductId AS product_id, @OldPrice AS old_price, @NewPrice AS new_price;
+END;
+GO
+
+EXEC dbo.UpdateProductPrice @ProductId = 1, @NewPrice = 47000.00;
+SELECT * FROM dbo.PriceLog ORDER BY log_id DESC;
+GO
+
+-- 9.10. Скалярная функция: средняя цена категории.
+CREATE OR ALTER FUNCTION dbo.fn_AvgPriceByCategory(@CategoryId INT)
+RETURNS DECIMAL(10,2)
+AS
+BEGIN
+    DECLARE @Avg DECIMAL(10,2);
+    SELECT @Avg = AVG(price) FROM dbo.Products WHERE category_id = @CategoryId;
+    RETURN ISNULL(@Avg, 0);
+END;
+GO
+
+SELECT dbo.fn_AvgPriceByCategory(6) AS avg_price_category_6;
+GO
+
+-- 9.11. Процедура: топ-N товаров по цене.
+CREATE OR ALTER PROCEDURE dbo.GetTopProducts
+    @N INT = 10
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @N IS NULL OR @N <= 0 SET @N = 10;
+
+    SELECT TOP (@N) id, name, price
+    FROM dbo.Products
+    ORDER BY price DESC;
+END;
+GO
+
+EXEC dbo.GetTopProducts;        -- 10 по умолчанию
+EXEC dbo.GetTopProducts @N = 3;
+GO
+
+-- 9.12. Процедура: удаление неактивных товаров без позиций в заказах.
+CREATE OR ALTER PROCEDURE dbo.DeleteInactiveProducts
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DELETE p
+    FROM dbo.Products p
+    WHERE p.is_active = 0
+      AND NOT EXISTS (SELECT 1 FROM dbo.Order_Items oi WHERE oi.product_id = p.id);
+
+    SELECT @@ROWCOUNT AS deleted_count;
+END;
+GO
+
+EXEC dbo.DeleteInactiveProducts;
+GO
+
+-- 9.13. Функция: количество дней с регистрации клиента.
+CREATE OR ALTER FUNCTION dbo.fn_CustomerAge(@CustomerId INT)
+RETURNS INT
+AS
+BEGIN
+    DECLARE @Days INT;
+    SELECT @Days = DATEDIFF(DAY, registration_date, CAST(SYSDATETIME() AS DATE))
+    FROM dbo.Customers
+    WHERE id = @CustomerId;
+    RETURN @Days;
+END;
+GO
+
+SELECT id, first_name, last_name, registration_date, dbo.fn_CustomerAge(id) AS days_since_registration
+FROM dbo.Customers
+ORDER BY id;
+GO
+
+-- 9.14. Процедура с TRY...CATCH: вставка товара с дублирующимся sku.
+CREATE OR ALTER PROCEDURE dbo.TryAddProduct
+    @Sku        NVARCHAR(50),
+    @Name       NVARCHAR(200),
+    @CategoryId INT,
+    @Price      DECIMAL(10,2),
+    @CostPrice  DECIMAL(10,2)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    BEGIN TRY
+        INSERT INTO dbo.Products (sku, name, category_id, price, cost_price)
+        VALUES (@Sku, @Name, @CategoryId, @Price, @CostPrice);
+
+        SELECT N'Товар успешно добавлен' AS result_message;
+    END TRY
+    BEGIN CATCH
+        SELECT
+            ERROR_NUMBER()  AS error_number,
+            ERROR_MESSAGE() AS error_message;
+    END CATCH;
+END;
+GO
+
+-- Дубликат sku: ошибка перехвачена TRY...CATCH, понятное сообщение возвращено.
+EXEC dbo.TryAddProduct
+    @Sku = N'SOF-001',
+    @Name = N'Диван-дубль',
+    @CategoryId = 6,
+    @Price = 1000.00,
+    @CostPrice = 500.00;
+GO
+
+-- 9.15. Процедура vs функция (письменно):
+-- * Процедура выполняет действия (DML, DDL, транзакции) и может ничего
+--   не возвращать; вызывается через EXEC. GetCustomerTotal меняет данные
+--   через OUTPUT-параметры — это побочный эффект, недопустимый в функции.
+-- * Функция обязана вернуть значение (скаляр или таблицу), не может менять
+--   данные и использоваться для DML; зато её можно вызывать в SELECT/WHERE/JOIN.
+--   Поэтому, например, GetDiscount и fn_CustomerAge логично реализованы
+--   как функции, а CreateOrder — только как процедура.
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 10. Триггеры: AFTER, INSTEAD OF
+-- ============================================================================
+
+-- 10.1. AFTER INSERT-триггер: лог новых заказов.
+IF OBJECT_ID(N'dbo.OrderLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.OrderLog (
+        log_id   INT IDENTITY(1,1) PRIMARY KEY,
+        order_id INT,
+        action   VARCHAR(20),
+        log_date DATETIME DEFAULT GETDATE()
+    );
+END;
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_Orders_Insert
+ON dbo.Orders
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.OrderLog (order_id, action)
+    SELECT id, 'INSERT' FROM inserted;
+END;
+GO
+
+-- Тестовый заказ (вставляем один раз, чтобы не нарушить уникальность order_number).
+IF NOT EXISTS (SELECT 1 FROM dbo.Orders WHERE order_number = N'ORD-TEST-01')
+    INSERT INTO dbo.Orders (order_number, customer_id, order_date, delivery_address,
+                            status, total_amount, payment_method, payment_status)
+    VALUES (N'ORD-TEST-01', 1, GETDATE(), N'Тестовый адрес', N'новый', 1000.00, N'карта', N'не оплачен');
+GO
+
+SELECT * FROM dbo.OrderLog ORDER BY log_id;
+GO
+
+-- 10.2. AFTER UPDATE-триггер: контроль цены.
+CREATE OR ALTER TRIGGER dbo.trg_Products_PriceCheck
+ON dbo.Products
+AFTER UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM inserted WHERE price < 0)
+    BEGIN
+        RAISERROR(N'Цена не может быть отрицательной', 16, 1);
+        ROLLBACK TRANSACTION;
+    END;
+END;
+GO
+
+BEGIN TRY
+    UPDATE dbo.Products SET price = -100 WHERE id = 1;
+    SELECT N'Обновление прошло (неожиданно)' AS result;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS error_number, ERROR_MESSAGE() AS error_message;
+END CATCH;
+GO
+
+SELECT id, name, price FROM dbo.Products WHERE id = 1;   -- цена не изменилась
+GO
+
+-- 10.3. INSTEAD OF DELETE: мягкое удаление.
+IF COL_LENGTH(N'dbo.Products', N'is_deleted') IS NULL
+    ALTER TABLE dbo.Products ADD is_deleted BIT NOT NULL DEFAULT 0;
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_Products_SoftDelete
+ON dbo.Products
+INSTEAD OF DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE dbo.Products
+    SET is_deleted = 1, is_active = 0
+    WHERE id IN (SELECT id FROM deleted);
+END;
+GO
+
+DELETE FROM dbo.Products WHERE id = 20;
+GO
+
+SELECT id, name, is_active, is_deleted FROM dbo.Products WHERE id = 20;
+GO
+
+-- 10.4. AFTER DELETE-триггер: лог удалённых клиентов.
+IF OBJECT_ID(N'dbo.CustomerLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.CustomerLog (
+        log_id      INT IDENTITY(1,1) PRIMARY KEY,
+        customer_id INT,
+        full_name   NVARCHAR(200),
+        action      VARCHAR(20),
+        log_date    DATETIME DEFAULT GETDATE()
+    );
+END;
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_Customers_DeleteLog
+ON dbo.Customers
+AFTER DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.CustomerLog (customer_id, full_name, action)
+    SELECT id, first_name + N' ' + last_name, 'DELETE' FROM deleted;
+END;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.Customers WHERE email = N'log.test@example.com')
+    INSERT INTO dbo.Customers (first_name, last_name, email, registration_date, loyalty_points)
+    VALUES (N'Лог', N'Тестов', N'log.test@example.com', CAST(GETDATE() AS DATE), 0);
+
+DELETE FROM dbo.Customers WHERE email = N'log.test@example.com';
+GO
+
+SELECT * FROM dbo.CustomerLog ORDER BY log_id DESC;
+GO
+
+-- 10.5. Триггер: запрет удаления категории с товарами.
+CREATE OR ALTER TRIGGER dbo.trg_Categories_NoDeleteWithProducts
+ON dbo.Categories
+INSTEAD OF DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (
+        SELECT 1
+        FROM dbo.Products p
+        INNER JOIN deleted d ON d.id = p.category_id
+    )
+    BEGIN
+        RAISERROR(N'Нельзя удалить категорию, в которой есть товары', 16, 1);
+        RETURN;
+    END;
+
+    DELETE c
+    FROM dbo.Categories c
+    INNER JOIN deleted d ON d.id = c.id;
+END;
+GO
+
+BEGIN TRY
+    DECLARE @CatWithProducts INT = (SELECT TOP 1 category_id FROM dbo.Products ORDER BY category_id);
+    DELETE FROM dbo.Categories WHERE id = @CatWithProducts;
+    SELECT N'Удаление прошло (неожиданно)' AS result;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS error_number, ERROR_MESSAGE() AS error_message;
+END CATCH;
+GO
+
+-- 10.6. Триггер: автоматическое уменьшение остатка на складе.
+CREATE OR ALTER TRIGGER dbo.trg_OrderItems_DecreaseStock
+ON dbo.Order_Items
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE w
+    SET w.quantity = w.quantity - i.qty
+    FROM dbo.Warehouse w
+    INNER JOIN (
+        SELECT product_id, SUM(quantity) AS qty
+        FROM inserted
+        GROUP BY product_id
+    ) i ON i.product_id = w.product_id;
+END;
+GO
+
+-- Демонстрация в транзакции с откатом (данные склада не меняются).
+BEGIN TRAN;
+    DECLARE @StockProduct INT = (
+        SELECT TOP 1 product_id FROM dbo.Warehouse
+        WHERE quantity > 5 ORDER BY product_id
+    );
+    INSERT INTO dbo.Order_Items (order_id, product_id, quantity, unit_price, discount_percent, total_price)
+    VALUES (1, @StockProduct, 1, 100.00, 0.00, 100.00);
+    SELECT product_id, quantity FROM dbo.Warehouse WHERE product_id = @StockProduct;
+ROLLBACK;
+GO
+
+-- 10.7. Триггер: запрет отрицательного остатка.
+CREATE OR ALTER TRIGGER dbo.trg_Warehouse_NoNegative
+ON dbo.Warehouse
+AFTER UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (SELECT 1 FROM inserted WHERE quantity < 0)
+    BEGIN
+        RAISERROR(N'Остаток не может быть отрицательным', 16, 1);
+        ROLLBACK TRANSACTION;
+    END;
+END;
+GO
+
+BEGIN TRY
+    UPDATE dbo.Warehouse SET quantity = -5
+    WHERE product_id = (SELECT TOP 1 product_id FROM dbo.Warehouse ORDER BY product_id);
+    SELECT N'Обновление прошло (неожиданно)' AS result;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS error_number, ERROR_MESSAGE() AS error_message;
+END CATCH;
+GO
+
+-- 10.8. Триггер: логирование изменений цены (deleted / inserted).
+IF OBJECT_ID(N'dbo.PriceLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.PriceLog (
+        log_id     INT IDENTITY(1,1) PRIMARY KEY,
+        product_id INT NOT NULL,
+        old_price  DECIMAL(10,2) NULL,
+        new_price  DECIMAL(10,2) NULL,
+        changed_at DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+        changed_by NVARCHAR(100) NOT NULL DEFAULT SUSER_SNAME()
+    );
+END;
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_Products_PriceLog
+ON dbo.Products
+AFTER UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.PriceLog (product_id, old_price, new_price)
+    SELECT i.id, d.price, i.price
+    FROM inserted i
+    INNER JOIN deleted d ON d.id = i.id
+    WHERE i.price <> d.price;
+END;
+GO
+
+UPDATE dbo.Products SET price = price * 1.01 WHERE id = 2;
+GO
+
+SELECT TOP 5 * FROM dbo.PriceLog ORDER BY log_id DESC;
+GO
+
+-- 10.9. Триггер: проверка даты доставки.
+CREATE OR ALTER TRIGGER dbo.trg_Deliveries_CheckDates
+ON dbo.Deliveries
+AFTER INSERT, UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF EXISTS (
+        SELECT 1 FROM inserted
+        WHERE actual_date IS NOT NULL
+          AND planned_date IS NOT NULL
+          AND actual_date < planned_date
+    )
+    BEGIN
+        RAISERROR(N'Дата фактической доставки не может быть раньше плановой', 16, 1);
+        ROLLBACK TRANSACTION;
+    END;
+END;
+GO
+
+BEGIN TRY
+    UPDATE dbo.Deliveries
+    SET actual_date = DATEADD(DAY, -1, planned_date)
+    WHERE id = (SELECT TOP 1 id FROM dbo.Deliveries ORDER BY id);
+    SELECT N'Обновление прошло (неожиданно)' AS result;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS error_number, ERROR_MESSAGE() AS error_message;
+END CATCH;
+GO
+
+-- 10.10. Триггер: запрет дублирования отзывов (INSTEAD OF INSERT).
+CREATE OR ALTER TRIGGER dbo.trg_Reviews_NoDuplicates
+ON dbo.Reviews
+INSTEAD OF INSERT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF EXISTS (
+        SELECT 1
+        FROM inserted i
+        INNER JOIN dbo.Reviews r
+                ON r.product_id = i.product_id
+               AND r.customer_id = i.customer_id
+    )
+    BEGIN
+        RAISERROR(N'Клиент уже оставил отзыв на этот товар', 16, 1);
+        RETURN;
+    END;
+
+    INSERT INTO dbo.Reviews (product_id, customer_id, rating, comment, review_date, is_approved)
+    SELECT product_id, customer_id, rating, comment, review_date, is_approved
+    FROM inserted;
+END;
+GO
+
+-- Демонстрация: повторный отзыв того же клиента на товар 1 отклоняется.
+BEGIN TRY
+    INSERT INTO dbo.Reviews (product_id, customer_id, rating, comment, review_date, is_approved)
+    VALUES (1, (SELECT TOP 1 customer_id FROM dbo.Reviews WHERE product_id = 1), 5, N'Повторный отзыв', SYSDATETIME(), 1);
+    SELECT N'Отзыв добавлен (неожиданно)' AS result;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_NUMBER() AS error_number, ERROR_MESSAGE() AS error_message;
+END CATCH;
+GO
+
+-- 10.11. Отключение и включение триггера.
+DISABLE TRIGGER dbo.trg_Orders_Insert ON dbo.Orders;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.Orders WHERE order_number = N'ORD-NOLOG-01')
+    INSERT INTO dbo.Orders (order_number, customer_id, order_date, delivery_address,
+                            status, total_amount, payment_method, payment_status)
+    VALUES (N'ORD-NOLOG-01', 1, GETDATE(), N'Адрес без лога', N'новый', 2000.00, N'карта', N'не оплачен');
+GO
+
+SELECT COUNT(*) AS orderlog_rows_while_disabled FROM dbo.OrderLog;
+GO
+
+ENABLE TRIGGER dbo.trg_Orders_Insert ON dbo.Orders;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.Orders WHERE order_number = N'ORD-LOG-02')
+    INSERT INTO dbo.Orders (order_number, customer_id, order_date, delivery_address,
+                            status, total_amount, payment_method, payment_status)
+    VALUES (N'ORD-LOG-02', 1, GETDATE(), N'Адрес с логом', N'новый', 3000.00, N'карта', N'не оплачен');
+GO
+
+SELECT * FROM dbo.OrderLog ORDER BY log_id DESC;
+GO
+
+-- 10.12. Рекурсивные триггеры (объяснение).
+--     Рекурсивный триггер — это триггер, который в ходе своего выполнения
+--     вызывает сам себя (прямая рекурсия) либо другой триггер, который
+--     снова вызывает первый (косвенная рекурсия). По умолчанию для базы
+--     рекурсивное срабатывание AFTER-триггеров отключено; включается так:
+--
+--     ALTER DATABASE FurnitureStore SET RECURSIVE_TRIGGERS ON;
+--
+--     Рекурсия опасна бесконечным циклом и переполнением вложенности
+--     (максимум 32 уровня). Управлять можно через:
+--     ALTER DATABASE ... SET RECURSIVE_TRIGGERS ON/OFF;
+--     sp_configure 'nested triggers', 1/0;
+--     а также через проверку @@NESTLEVEL и условия в теле триггера.
+GO
+
+-- 10.13. Триггер и CHECK-ограничение (сравнение).
+--     Для проверки price >= 0 достаточно ограничения:
+--         ALTER TABLE dbo.Products ADD CONSTRAINT CK_Products_Price CHECK (price >= 0);
+--     CHECK проще, объявляется декларативно, проверяется оптимизатором и
+--     не требует поддержки в коде. Триггер (10.2) нужен там, где правило
+--     зависит от других таблиц или от разницы old/new: например, запрет
+--     удаления категории с товарами (10.5), уменьшение остатка (10.6),
+--     аудит изменений (10.15) — это нельзя выразить через CHECK.
+GO
+
+-- 10.14. INSTEAD OF UPDATE-триггер на представлении.
+--       В части 1 (задание 5.13) представление vw_ActiveProducts создано
+--       с WITH CHECK OPTION, а на такое представление нельзя повесить
+--       INSTEAD OF-триггер. Поэтому для демонстрации создаём отдельное
+--       редактируемое представление без CHECK OPTION.
+IF OBJECT_ID(N'dbo.vw_ProductsForUpdate', N'V') IS NULL
+    EXEC(N'
+        CREATE VIEW dbo.vw_ProductsForUpdate
+        AS
+        SELECT id, sku, name, category_id, price, is_active
+        FROM dbo.Products
+        WHERE is_active = 1');
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_vw_ActiveProducts_Update
+ON dbo.vw_ProductsForUpdate
+INSTEAD OF UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE p
+    SET p.sku      = i.sku,
+        p.name     = i.name,
+        p.price    = i.price,
+        p.is_active = i.is_active
+    FROM dbo.Products p
+    INNER JOIN inserted i ON i.id = p.id;
+END;
+GO
+
+UPDATE dbo.vw_ProductsForUpdate
+SET price = price * 1.02
+WHERE id = 3;
+GO
+
+SELECT id, name, price, is_active FROM dbo.vw_ProductsForUpdate WHERE id = 3;
+GO
+
+-- 10.15. Аудит: универсальный триггер для всех изменений Orders.
+IF OBJECT_ID(N'dbo.AuditLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.AuditLog (
+        audit_id   INT IDENTITY(1,1) PRIMARY KEY,
+        table_name SYSNAME      NOT NULL,
+        operation  VARCHAR(10)  NOT NULL,   -- INSERT / UPDATE / DELETE
+        key_value  INT          NULL,
+        changed_at DATETIME2    NOT NULL DEFAULT SYSDATETIME(),
+        changed_by SYSNAME      NOT NULL DEFAULT SUSER_SNAME()
+    );
+END;
+GO
+
+CREATE OR ALTER TRIGGER dbo.trg_Orders_Audit
+ON dbo.Orders
+AFTER INSERT, UPDATE, DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF EXISTS (SELECT 1 FROM inserted) AND NOT EXISTS (SELECT 1 FROM deleted)
+        INSERT INTO dbo.AuditLog (table_name, operation, key_value)
+        SELECT N'Orders', 'INSERT', id FROM inserted;
+
+    IF EXISTS (SELECT 1 FROM inserted) AND EXISTS (SELECT 1 FROM deleted)
+        INSERT INTO dbo.AuditLog (table_name, operation, key_value)
+        SELECT N'Orders', 'UPDATE', id FROM inserted;
+
+    IF NOT EXISTS (SELECT 1 FROM inserted) AND EXISTS (SELECT 1 FROM deleted)
+        INSERT INTO dbo.AuditLog (table_name, operation, key_value)
+        SELECT N'Orders', 'DELETE', id FROM deleted;
+END;
+GO
+
+-- Демонстрация: изменение статуса заказа и запись в AuditLog.
+BEGIN TRAN;
+    UPDATE dbo.Orders SET status = N'подтвержден' WHERE id = 2;
+    SELECT TOP 5 * FROM dbo.AuditLog ORDER BY audit_id DESC;
+ROLLBACK;
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 11. Курсоры и set-based альтернативы
+-- ============================================================================
+
+-- 11.1. Курсор: построчный вывод товаров.
+DECLARE @id INT, @name NVARCHAR(200), @price DECIMAL(10,2);
+
+DECLARE cur CURSOR FOR
+    SELECT id, name, price FROM dbo.Products ORDER BY id;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @id, @name, @price;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    PRINT CONCAT(@id, ' | ', @name, ' | ', @price);
+    FETCH NEXT FROM cur INTO @id, @name, @price;
+END;
+
+CLOSE cur;
+DEALLOCATE cur;
+GO
+
+-- 11.2. Set-based альтернатива курсору (тот же результат одним запросом).
+SET STATISTICS TIME ON;
+
+SELECT id, name, price
+FROM dbo.Products
+ORDER BY id;
+
+SET STATISTICS TIME OFF;
+GO
+
+-- 11.3. Курсор с обновлением: повышение цены на 1%.
+--     Демонстрация в транзакции с откатом, чтобы не менять данные при
+--     повторном запуске. В учебной БД можно заменить ROLLBACK на COMMIT.
+BEGIN TRAN;
+
+DECLARE @id INT, @price DECIMAL(10,2);
+
+DECLARE cur CURSOR FOR
+    SELECT id, price FROM dbo.Products;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @id, @price;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    UPDATE dbo.Products SET price = @price * 1.01 WHERE id = @id;
+    FETCH NEXT FROM cur INTO @id, @price;
+END;
+
+CLOSE cur;
+DEALLOCATE cur;
+
+SELECT TOP 5 id, name, price FROM dbo.Products ORDER BY id;
+
+ROLLBACK;
+-- Set-based альтернатива (эквивалент):
+-- UPDATE dbo.Products SET price = price * 1.01;
+GO
+
+-- 11.4. Курсор: сумма заказов по клиентам.
+DECLARE @customerId INT, @customerName NVARCHAR(200), @ordersSum DECIMAL(12,2);
+
+DECLARE cur CURSOR FOR
+    SELECT c.id,
+           c.first_name + N' ' + c.last_name,
+           ISNULL(SUM(o.total_amount), 0)
+    FROM dbo.Customers c
+    LEFT JOIN dbo.Orders o ON o.customer_id = c.id
+    GROUP BY c.id, c.first_name, c.last_name
+    ORDER BY c.id;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @customerId, @customerName, @ordersSum;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    PRINT CONCAT('Клиент ', @customerId, ' (', @customerName, '): ', @ordersSum);
+    FETCH NEXT FROM cur INTO @customerId, @customerName, @ordersSum;
+END;
+
+CLOSE cur;
+DEALLOCATE cur;
+GO
+
+-- 11.5. Set-based альтернатива для 11.4.
+SELECT
+    c.id,
+    c.first_name + N' ' + c.last_name AS customer_name,
+    ISNULL(SUM(o.total_amount), 0)    AS orders_sum
+FROM dbo.Customers c
+LEFT JOIN dbo.Orders o ON o.customer_id = c.id
+GROUP BY c.id, c.first_name, c.last_name
+ORDER BY c.id;
+GO
+
+-- 11.6. Курсор: проверка остатков и предупреждения.
+DECLARE @productId INT, @qty INT, @minQty INT, @productName NVARCHAR(200);
+
+DECLARE cur CURSOR FOR
+    SELECT w.product_id, w.quantity, w.min_stock_level, p.name
+    FROM dbo.Warehouse w
+    INNER JOIN dbo.Products p ON p.id = w.product_id
+    ORDER BY w.product_id;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @productId, @qty, @minQty, @productName;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    IF @qty < @minQty
+        PRINT CONCAT('ВНИМАНИЕ: ', @productName, ' (id=', @productId,
+                     ') остаток ', @qty, ' < минимума ', @minQty);
+    FETCH NEXT FROM cur INTO @productId, @qty, @minQty, @productName;
+END;
+
+CLOSE cur;
+DEALLOCATE cur;
+GO
+
+-- 11.7. Set-based альтернатива для 11.6.
+SELECT
+    p.id,
+    p.name,
+    w.quantity,
+    w.min_stock_level
+FROM dbo.Warehouse w
+INNER JOIN dbo.Products p ON p.id = w.product_id
+WHERE w.quantity < w.min_stock_level
+ORDER BY p.id;
+GO
+
+-- 11.8. Курсор: формирование строки отчёта (список категорий).
+DECLARE @categories NVARCHAR(MAX) = N'';
+DECLARE @catName NVARCHAR(200);
+
+DECLARE cur CURSOR FOR
+    SELECT name FROM dbo.Categories ORDER BY name;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @catName;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @categories = @categories + @catName + N', ';
+    FETCH NEXT FROM cur INTO @catName;
+END;
+
+CLOSE cur;
+DEALLOCATE cur;
+
+SELECT LEFT(@categories, LEN(@categories) - 1) AS categories_list;
+GO
+
+-- 11.9. Set-based альтернатива для 11.8.
+SELECT STRING_AGG(name, N', ') WITHIN GROUP (ORDER BY name) AS categories_list
+FROM dbo.Categories;
+GO
+
+-- 11.10. Курсор с FAST_FORWARD.
+--     FAST_FORWARD = FORWARD_ONLY + READ_ONLY, самый быстрый тип курсора,
+--     когда не требуется изменять данные или двигаться назад.
+DECLARE @id INT, @name NVARCHAR(200), @price DECIMAL(10,2);
+
+DECLARE cur CURSOR FAST_FORWARD FOR
+    SELECT id, name, price FROM dbo.Products ORDER BY id;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @id, @name, @price;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    PRINT CONCAT(@id, ' | ', @name, ' | ', @price);
+    FETCH NEXT FROM cur INTO @id, @name, @price;
+END;
+
+CLOSE cur;
+DEALLOCATE cur;
+GO
+
+-- 11.11. Курсор только для чтения.
+--     READ_ONLY запрещает UPDATE/DELETE через курсор. Это защищает данные
+--     и позволяет СУБД выбрать более дешёвый план (часто через оптимизацию
+--     до FAST_FORWARD). Используется, когда строки только читаются.
+DECLARE @id INT, @name NVARCHAR(200);
+
+DECLARE cur CURSOR READ_ONLY FOR
+    SELECT id, name FROM dbo.Products;
+
+OPEN cur;
+FETCH NEXT FROM cur INTO @id, @name;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    -- UPDATE через этот курсор невозможен (только чтение).
+    FETCH NEXT FROM cur INTO @id, @name;
+END;
+
+CLOSE cur;
+DEALLOCATE cur;
+GO
+
+-- 11.12. Вложенные курсоры: категории → товары.
+DECLARE @catId INT, @catName NVARCHAR(200);
+DECLARE @prodId INT, @prodName NVARCHAR(200), @prodPrice DECIMAL(10,2);
+
+DECLARE curCat CURSOR FAST_FORWARD FOR
+    SELECT id, name FROM dbo.Categories ORDER BY name;
+
+OPEN curCat;
+FETCH NEXT FROM curCat INTO @catId, @catName;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    PRINT CONCAT('Категория: ', @catName);
+
+    DECLARE curProd CURSOR FAST_FORWARD FOR
+        SELECT id, name, price
+        FROM dbo.Products
+        WHERE category_id = @catId
+        ORDER BY price DESC;
+
+    OPEN curProd;
+    FETCH NEXT FROM curProd INTO @prodId, @prodName, @prodPrice;
+
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        IF @prodName IS NOT NULL
+            PRINT CONCAT('    - ', @prodName, ' (', @prodPrice, ')');
+        FETCH NEXT FROM curProd INTO @prodId, @prodName, @prodPrice;
+    END;
+
+    CLOSE curProd;
+    DEALLOCATE curProd;
+
+    FETCH NEXT FROM curCat INTO @catId, @catName;
+END;
+
+CLOSE curCat;
+DEALLOCATE curCat;
+GO
+
+-- 11.13. Сравнение производительности курсора и set-based на 10 000 строк.
+IF OBJECT_ID(N'tempdb..#T', N'U') IS NOT NULL DROP TABLE #T;
+
+CREATE TABLE #T (n INT PRIMARY KEY);
+
+WITH Numbers AS (
+    SELECT 1 AS n
+    UNION ALL
+    SELECT n + 1 FROM Numbers WHERE n < 10000
+)
+INSERT INTO #T (n)
+SELECT n FROM Numbers
+OPTION (MAXRECURSION 0);
+
+DECLARE @t0 DATETIME2 = SYSDATETIME();
+DECLARE @cursorSum BIGINT = 0;
+DECLARE @n INT;
+
+DECLARE cur CURSOR FAST_FORWARD FOR SELECT n FROM #T;
+OPEN cur;
+FETCH NEXT FROM cur INTO @n;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @cursorSum = @cursorSum + @n;
+    FETCH NEXT FROM cur INTO @n;
+END;
+CLOSE cur;
+DEALLOCATE cur;
+
+DECLARE @t1 DATETIME2 = SYSDATETIME();
+
+DECLARE @setSum BIGINT = (SELECT SUM(n) FROM #T);
+
+DECLARE @t2 DATETIME2 = SYSDATETIME();
+
+SELECT
+    DATEDIFF(MILLISECOND, @t0, @t1) AS cursor_ms,
+    DATEDIFF(MILLISECOND, @t1, @t2) AS set_based_ms,
+    @cursorSum AS cursor_sum,
+    @setSum    AS set_based_sum;
+
+DROP TABLE #T;
+GO
+
+-- 11.14. Курсор в хранимой процедуре.
+CREATE OR ALTER PROCEDURE dbo.PrintProducts
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @id INT, @name NVARCHAR(200), @price DECIMAL(10,2);
+
+    DECLARE cur CURSOR FAST_FORWARD FOR
+        SELECT id, name, price FROM dbo.Products ORDER BY id;
+
+    OPEN cur;
+    FETCH NEXT FROM cur INTO @id, @name, @price;
+
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        PRINT CONCAT(@id, ' | ', @name, ' | ', @price);
+        FETCH NEXT FROM cur INTO @id, @name, @price;
+    END;
+
+    CLOSE cur;
+    DEALLOCATE cur;
+END;
+GO
+
+EXEC dbo.PrintProducts;
+GO
+
+-- 11.15. Когда курсор оправдан (письменно).
+--     1) Построчный вызов другой процедуры/функции, которую нельзя
+--        применить ко множеству строк (например, EXEC для каждой строки
+--        с разными параметрами).
+--     2) Пошаговая обработка с зависимостью от предыдущей строки и
+--        сложной бизнес-логикой, которую неудобно выразить оконными
+--        функциями (хотя часто это всё же можно через OVER).
+--     3) Административные задачи: обход объектов БД и выполнение
+--        динамического SQL/DDL для каждого из них (обслуживание индексов,
+--        пересборка, генерация скриптов).
+--     Во всех остальных случаях set-based решение (JOIN, GROUP BY,
+--     оконные функции, STRING_AGG) быстрее и масштабируемее: курсор
+--     обрабатывает строки по одной и создаёт накладные расходы на FETCH.
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 12. Динамический SQL и защита от SQL-инъекций
+-- ============================================================================
+
+-- 12.1. Параметризованный динамический SQL через sp_executesql.
+DECLARE @sql NVARCHAR(MAX);
+DECLARE @cat INT = 6;
+
+SET @sql = N'SELECT id, name, price FROM dbo.Products WHERE category_id = @c ORDER BY price DESC';
+EXEC sp_executesql @sql, N'@c INT', @c = @cat;
+GO
+
+-- 12.2. Уязвимость: конкатенация строк (SQL-инъекция).
+--     @name = ' OR 1=1 --  превращает условие в всегда истинное,
+--     а -- комментирует остаток запроса, поэтому вернутся ВСЕ строки.
+DECLARE @name VARCHAR(100) = ''' OR 1=1 --';
+DECLARE @sql NVARCHAR(MAX) = N'SELECT * FROM dbo.Products WHERE name = ''' + @name + '''';
+
+PRINT @sql;
+EXEC(@sql);
+GO
+
+-- 12.3. Безопасная альтернатива: параметр передаётся как значение.
+DECLARE @name VARCHAR(100) = ''' OR 1=1 --';
+DECLARE @sql NVARCHAR(MAX) = N'SELECT * FROM dbo.Products WHERE name = @n';
+
+EXEC sp_executesql @sql, N'@n VARCHAR(100)', @n = @name;
+-- Результат пуст: инъекция не сработала, @n сравнивается как обычная строка.
+GO
+
+-- 12.4. Динамический SQL: количество строк в указанной таблице.
+CREATE OR ALTER PROCEDURE dbo.CountRows
+    @TableName SYSNAME
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = @TableName)
+        THROW 51001, N'Таблица не найдена', 1;
+
+    DECLARE @sql NVARCHAR(MAX) =
+        N'SELECT COUNT(*) AS row_count FROM ' + QUOTENAME(@TableName);
+
+    EXEC sp_executesql @sql;
+END;
+GO
+
+EXEC dbo.CountRows @TableName = N'Products';
+EXEC dbo.CountRows @TableName = N'Orders';
+GO
+
+-- 12.5. Динамический SQL: динамическая сортировка с валидацией.
+CREATE OR ALTER PROCEDURE dbo.GetProductsSorted
+    @SortColumn VARCHAR(50) = N'name',
+    @SortDir    VARCHAR(4)  = N'ASC'
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @SortColumn NOT IN (N'id', N'sku', N'name', N'price', N'category_id')
+        THROW 51002, N'Недопустимый столбец сортировки', 1;
+
+    IF UPPER(@SortDir) NOT IN (N'ASC', N'DESC')
+        THROW 51003, N'Недопустимое направление сортировки', 1;
+
+    DECLARE @sql NVARCHAR(MAX) =
+        N'SELECT id, sku, name, price, category_id FROM dbo.Products ORDER BY '
+        + QUOTENAME(@SortColumn) + N' ' + @SortDir;
+
+    EXEC sp_executesql @sql;
+END;
+GO
+
+EXEC dbo.GetProductsSorted @SortColumn = N'price', @SortDir = N'DESC';
+GO
+
+-- 12.6. Динамический SQL: создание таблицы-архива.
+CREATE OR ALTER PROCEDURE dbo.CreateArchiveTable
+    @Suffix VARCHAR(20)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @Suffix IS NULL OR @Suffix = N''
+       OR @Suffix NOT LIKE '[A-Za-z0-9_]%'
+       OR @Suffix LIKE '%[^A-Za-z0-9_]%'
+        THROW 51004, N'Суффикс содержит недопустимые символы', 1;
+
+    DECLARE @tableName SYSNAME = N'Orders_Archive_' + @Suffix;
+
+    IF OBJECT_ID(N'dbo.' + @tableName, N'U') IS NOT NULL
+        RETURN;
+
+    DECLARE @sql NVARCHAR(MAX) =
+        N'CREATE TABLE dbo.' + QUOTENAME(@tableName) + N' (
+              archive_id   INT IDENTITY(1,1) PRIMARY KEY,
+              order_id     INT,
+              order_number NVARCHAR(30),
+              total_amount DECIMAL(12,2),
+              archived_at  DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+          )';
+
+    EXEC sp_executesql @sql;
+END;
+GO
+
+EXEC dbo.CreateArchiveTable @Suffix = N'2024';
+SELECT * FROM dbo.Orders_Archive_2024;
+GO
+
+-- 12.7. Динамический SQL: массовое обновление столбца.
+CREATE OR ALTER PROCEDURE dbo.MassUpdateProducts
+    @Column SYSNAME,
+    @Value  NVARCHAR(100)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @Column NOT IN (N'is_active', N'warranty_months', N'color')
+        THROW 51005, N'Обновление этого столбца запрещено', 1;
+
+    DECLARE @sql NVARCHAR(MAX) =
+        N'UPDATE dbo.Products SET ' + QUOTENAME(@Column) + N' = @val';
+
+    EXEC sp_executesql @sql, N'@val NVARCHAR(100)', @val = @Value;
+
+    SELECT @@ROWCOUNT AS updated_rows;
+END;
+GO
+
+BEGIN TRAN;
+    EXEC dbo.MassUpdateProducts @Column = N'is_active', @Value = N'1';
+ROLLBACK;
+GO
+
+-- 12.8. QUOTENAME: экранирование закрывающей скобки ].
+SELECT QUOTENAME(N'Имя]столбца') AS quoted_name;
+-- Результат: [Имя]]столбца] — символ ] удвоен, поэтому имя нельзя «разорвать».
+-- QUOTENAME не даёт внедрить произвольный текст в идентификатор.
+DECLARE @sql NVARCHAR(MAX) = N'SELECT COUNT(*) AS c FROM dbo.' + QUOTENAME(N'Products');
+EXEC sp_executesql @sql;
+GO
+
+-- 12.9. SQL-инъекция через ORDER BY.
+--     Параметризовать имя столбца в ORDER BY нельзя: SQL Server не
+--     принимает параметр на месте идентификатора. Поэтому при
+--     конкатенации возникает уязвимость:
+DECLARE @sort VARCHAR(100) = N'1; DROP TABLE dbo.Products --';
+DECLARE @sql NVARCHAR(MAX) = N'SELECT id, name FROM dbo.Products ORDER BY ' + @sort;
+
+PRINT @sql;
+-- EXEC(@sql);  -- ОПАСНО! Выполнит DROP TABLE. Не запускаем.
+-- Защита: валидировать @sort по белому списку (см. 12.5), а не
+-- подставлять пользовательскую строку напрямую.
+GO
+
+-- 12.10. EXEC vs sp_executesql.
+--      EXEC(@sql) выполняет текст как есть: параметры приходится
+--      склеивать в строку (риск инъекции, нет переиспользования плана).
+--      sp_executesql принимает текст с параметрами и значения отдельно:
+--      безопасно и позволяет кэшировать план.
+DECLARE @sql2 NVARCHAR(MAX) =
+    N'SELECT COUNT(*) AS products_in_category FROM dbo.Products WHERE category_id = @c';
+EXEC sp_executesql @sql2, N'@c INT', @c = 6;
+
+DECLARE @sql3 NVARCHAR(MAX) =
+    N'SELECT COUNT(*) AS products_in_category FROM dbo.Products WHERE category_id = ' + CAST(6 AS NVARCHAR(10));
+EXEC(@sql3);
+GO
+
+-- 12.11. Кэширование планов.
+--      sp_executesql создаёт параметризованный план, который может
+--      переиспользоваться для разных значений @c. При конкатенации
+--      каждый новый текст запроса — это отдельный план (раздувание
+--      кэша планов и повторные компиляции).
+GO
+
+-- 12.12. Валидация имени таблицы по sys.tables перед динамическим SQL.
+CREATE OR ALTER PROCEDURE dbo.SafeSelectAll
+    @TableName SYSNAME
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM sys.tables
+        WHERE name = @TableName AND schema_id = SCHEMA_ID(N'dbo')
+    )
+        THROW 51006, N'Таблица не существует в схеме dbo', 1;
+
+    DECLARE @sql NVARCHAR(MAX) =
+        N'SELECT TOP 100 * FROM dbo.' + QUOTENAME(@TableName);
+
+    EXEC sp_executesql @sql;
+END;
+GO
+
+EXEC dbo.SafeSelectAll @TableName = N'Categories';
+GO
+
+-- 12.13. Принцип наименьших привилегий.
+--      Создаём пользователя без логина и даём только SELECT на Products.
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'limited_reader')
+    CREATE USER limited_reader WITHOUT LOGIN;
+GO
+
+GRANT SELECT ON dbo.Products TO limited_reader;
+
+EXECUTE AS USER = N'limited_reader';
+    SELECT COUNT(*) AS visible_products FROM dbo.Products;
+REVERT;
+GO
+
+-- 12.14. Аудит динамического SQL (Extended Events).
+IF NOT EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'xe_DynamicSQL')
+BEGIN
+    BEGIN TRY
+        EXEC(N'
+            CREATE EVENT SESSION [xe_DynamicSQL] ON SERVER
+            ADD EVENT sqlserver.sql_batch_completed
+                (ACTION(sqlserver.sql_text))
+            ADD TARGET package0.ring_buffer
+            WITH (MAX_DISPATCH_LATENCY = 5 SECONDS)');
+
+        EXEC(N'ALTER EVENT SESSION [xe_DynamicSQL] ON SERVER STATE = START');
+
+        SELECT N'Сессия Extended Events xe_DynamicSQL создана и запущена' AS result;
+    END TRY
+    BEGIN CATCH
+        SELECT ERROR_MESSAGE() AS result;
+    END CATCH;
+END;
+GO
+
+-- 12.15. Итоговое задание: безопасная процедура поиска.
+CREATE OR ALTER PROCEDURE dbo.SafeSearchProducts
+    @NamePart VARCHAR(100)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @NamePart IS NULL OR LEN(@NamePart) > 100
+        THROW 51007, N'Некорректная строка поиска', 1;
+
+    SELECT TOP 100
+        id,
+        name,
+        price,
+        category_id
+    FROM dbo.Products
+    WHERE name LIKE N'%' + @NamePart + N'%'
+    ORDER BY price DESC;
+END;
+GO
+
+EXEC dbo.SafeSearchProducts @NamePart = N'Диван';
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 13. Безопасность: пользователи, роли, GRANT/DENY/REVOKE
+-- ============================================================================
+
+-- 13.1. Создание логина (уровень сервера) и пользователя (уровень БД).
+IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'student_login')
+    CREATE LOGIN student_login WITH PASSWORD = N'Student#2024', CHECK_POLICY = OFF;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'student_user')
+    CREATE USER student_user FOR LOGIN student_login;
+GO
+
+SELECT name, type_desc
+FROM sys.database_principals
+WHERE name = N'student_user';
+GO
+
+-- 13.2. Выдача права SELECT на таблицу.
+GRANT SELECT ON dbo.Products TO student_user;
+GO
+
+EXECUTE AS USER = N'student_user';
+    SELECT * FROM fn_my_permissions(N'dbo.Products', N'OBJECT');
+REVERT;
+GO
+
+-- 13.3. Отзыв права (REVOKE).
+REVOKE SELECT ON dbo.Products FROM student_user;
+GO
+
+EXECUTE AS USER = N'student_user';
+    SELECT * FROM fn_my_permissions(N'dbo.Products', N'OBJECT');
+REVERT;
+GO
+
+-- 13.4. Роль db_datareader: чтение всех таблиц.
+IF IS_ROLEMEMBER(N'db_datareader', N'student_user') = 0
+    ALTER ROLE db_datareader ADD MEMBER student_user;
+GO
+
+EXECUTE AS USER = N'student_user';
+    SELECT COUNT(*) AS products_visible FROM dbo.Products;
+    SELECT COUNT(*) AS orders_visible   FROM dbo.Orders;
+REVERT;
+GO
+
+-- 13.5. Роль db_datawriter: изменение данных.
+IF IS_ROLEMEMBER(N'db_datawriter', N'student_user') = 0
+    ALTER ROLE db_datawriter ADD MEMBER student_user;
+GO
+
+EXECUTE AS USER = N'student_user';
+    BEGIN TRAN;
+        UPDATE dbo.Products SET is_active = is_active WHERE id = 1;
+    ROLLBACK;
+REVERT;
+GO
+
+-- 13.6. Пользовательская роль db_sales_role.
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'db_sales_role' AND type = 'R')
+    CREATE ROLE db_sales_role;
+GO
+
+GRANT SELECT ON dbo.Orders    TO db_sales_role;
+GRANT SELECT ON dbo.Customers TO db_sales_role;
+GRANT SELECT ON dbo.Products  TO db_sales_role;
+
+IF IS_ROLEMEMBER(N'db_sales_role', N'student_user') = 0
+    ALTER ROLE db_sales_role ADD MEMBER student_user;
+GO
+
+-- 13.7. DENY на столбец: запрет видеть закупочную цену.
+DENY SELECT ON dbo.Products(cost_price) TO student_user;
+GO
+
+EXECUTE AS USER = N'student_user';
+    BEGIN TRY
+        EXEC sp_executesql N'SELECT TOP 1 id, name, cost_price FROM dbo.Products';
+        SELECT N'Доступ к cost_price разрешён (неожиданно)' AS result;
+    END TRY
+    BEGIN CATCH
+        SELECT ERROR_NUMBER() AS error_number, ERROR_MESSAGE() AS error_message;
+    END CATCH;
+REVERT;
+GO
+
+-- 13.8. Схема sales и права на схему.
+IF NOT EXISTS (SELECT 1 FROM sys.schemas WHERE name = N'sales')
+    EXEC(N'CREATE SCHEMA sales');
+GO
+
+IF EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'dbo.vw_ProductsWithCategory'))
+   AND NOT EXISTS (SELECT 1 FROM sys.objects WHERE object_id = OBJECT_ID(N'sales.vw_ProductsWithCategory'))
+    ALTER SCHEMA sales TRANSFER dbo.vw_ProductsWithCategory;
+GO
+
+GRANT SELECT ON SCHEMA::sales TO student_user;
+GO
+
+-- 13.9. EXECUTE AS OWNER: процедура выполняется с правами владельца.
+CREATE OR ALTER PROCEDURE dbo.sp_GetProductsAsOwner
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT TOP 10 id, name, price FROM dbo.Products ORDER BY price DESC;
+END;
+GO
+
+GRANT EXECUTE ON dbo.sp_GetProductsAsOwner TO student_user;
+GO
+
+EXECUTE AS USER = N'student_user';
+    EXEC dbo.sp_GetProductsAsOwner;
+REVERT;
+GO
+
+-- 13.10. EXECUTE AS USER и REVERT.
+EXECUTE AS USER = N'student_user';
+    SELECT USER_NAME() AS [current_user];
+    SELECT COUNT(*) AS orders_visible FROM dbo.Orders;
+REVERT;
+SELECT USER_NAME() AS back_to_original_user;
+GO
+
+-- 13.11. Аудит неудачных входов (CREATE SERVER AUDIT).
+BEGIN TRY
+    IF NOT EXISTS (SELECT 1 FROM sys.server_audits WHERE name = N'FailedLoginsAudit')
+    BEGIN
+        EXEC(N'CREATE SERVER AUDIT FailedLoginsAudit TO APPLICATION_LOG');
+
+        EXEC(N'CREATE SERVER AUDIT SPECIFICATION FailedLoginsSpec
+               FOR SERVER AUDIT FailedLoginsAudit
+               ADD (FAILED_LOGIN_GROUP)');
+
+        EXEC(N'ALTER SERVER AUDIT FailedLoginsAudit WITH (STATE = ON)');
+        EXEC(N'ALTER SERVER AUDIT SPECIFICATION FailedLoginsSpec WITH (STATE = ON)');
+
+        SELECT N'Аудит неудачных входов включён' AS result;
+    END;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_MESSAGE() AS result;
+END CATCH;
+GO
+
+-- 13.12. Парольная политика.
+BEGIN TRY
+    IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'policy_login')
+        CREATE LOGIN policy_login
+        WITH PASSWORD = N'Str0ng#Pass2024',
+             CHECK_POLICY = ON,
+             CHECK_EXPIRATION = ON;
+
+    SELECT N'Логин с парольной политикой создан' AS result;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_MESSAGE() AS result;
+END CATCH;
+GO
+
+-- 13.13. Contained database (объяснение).
+--      Contained database — БД, пользователи которой аутентифицируются
+--      внутри самой базы, без привязки к логину сервера. Это упрощает
+--      перенос БД между серверами: не нужно пересоздавать логины.
+--      Включается на уровне сервера (contained database authentication)
+--      и базы: ALTER DATABASE FurnitureStore SET CONTAINMENT = PARTIAL;
+--      Затем пользователи создаются с паролем:
+--      CREATE USER app_user WITH PASSWORD = N'...';
+GO
+
+-- 13.14. Матрица прав для ролей.
+--      Роль      | Таблица     | SELECT | INSERT | UPDATE | DELETE
+--      ----------+-------------+--------+--------+--------+-------
+--      manager   | Orders      |   +    |   +    |   +    |   -
+--      manager   | Customers   |   +    |   +    |   +    |   -
+--      manager   | Products    |   +    |   -    |   -    |   -
+--      warehouse | Warehouse   |   +    |   -    |   +    |   -
+--      warehouse | Products    |   +    |   -    |   -    |   -
+--      courier   | Deliveries  |   +    |   -    |   +    |   -
+--      courier   | Orders      |   +    |   -    |   -    |   -
+GO
+
+-- 13.15. Итоговое: 3 логина/пользователя и роли по матрице 13.14.
+IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'manager_user')
+    CREATE LOGIN manager_user WITH PASSWORD = N'Manager#2024', CHECK_POLICY = OFF;
+IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'warehouse_user')
+    CREATE LOGIN warehouse_user WITH PASSWORD = N'Warehouse#2024', CHECK_POLICY = OFF;
+IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'courier_user')
+    CREATE LOGIN courier_user WITH PASSWORD = N'Courier#2024', CHECK_POLICY = OFF;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'manager_user')
+    CREATE USER manager_user FOR LOGIN manager_user;
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'warehouse_user')
+    CREATE USER warehouse_user FOR LOGIN warehouse_user;
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'courier_user')
+    CREATE USER courier_user FOR LOGIN courier_user;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'manager_role' AND type = 'R')
+    CREATE ROLE manager_role;
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'warehouse_role' AND type = 'R')
+    CREATE ROLE warehouse_role;
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'courier_role' AND type = 'R')
+    CREATE ROLE courier_role;
+GO
+
+-- manager
+GRANT SELECT, INSERT, UPDATE ON dbo.Orders    TO manager_role;
+GRANT SELECT, INSERT, UPDATE ON dbo.Customers TO manager_role;
+GRANT SELECT                 ON dbo.Products  TO manager_role;
+
+-- warehouse
+GRANT SELECT, UPDATE ON dbo.Warehouse TO warehouse_role;
+GRANT SELECT         ON dbo.Products  TO warehouse_role;
+GRANT SELECT         ON dbo.Categories TO warehouse_role;
+
+-- courier
+GRANT SELECT, UPDATE ON dbo.Deliveries TO courier_role;
+GRANT SELECT         ON dbo.Orders     TO courier_role;
+GRANT SELECT         ON dbo.Customers  TO courier_role;
+GO
+
+IF IS_ROLEMEMBER(N'manager_role', N'manager_user') = 0
+    ALTER ROLE manager_role ADD MEMBER manager_user;
+IF IS_ROLEMEMBER(N'warehouse_role', N'warehouse_user') = 0
+    ALTER ROLE warehouse_role ADD MEMBER warehouse_user;
+IF IS_ROLEMEMBER(N'courier_role', N'courier_user') = 0
+    ALTER ROLE courier_role ADD MEMBER courier_user;
+GO
+
+SELECT r.name AS role_name, m.name AS member_name
+FROM sys.database_role_members rm
+INNER JOIN sys.database_principals r ON r.principal_id = rm.role_principal_id
+INNER JOIN sys.database_principals m ON m.principal_id = rm.member_principal_id
+WHERE r.name IN (N'manager_role', N'warehouse_role', N'courier_role')
+ORDER BY r.name, m.name;
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 14. Аналитические отчёты: PIVOT/UNPIVOT, ROLLUP, CUBE, GROUPING SETS
+-- ============================================================================
+
+-- 14.1. PIVOT: продажи по категориям и месяцам.
+SELECT
+    category_name,
+    [1] AS Jan,
+    [2] AS Feb,
+    [3] AS Mar
+FROM (
+    SELECT
+        c.name               AS category_name,
+        MONTH(o.order_date)  AS m,
+        oi.total_price
+    FROM dbo.Orders o
+    INNER JOIN dbo.Order_Items oi ON oi.order_id = o.id
+    INNER JOIN dbo.Products    p  ON p.id  = oi.product_id
+    INNER JOIN dbo.Categories  c  ON c.id  = p.category_id
+) AS src
+PIVOT (
+    SUM(total_price) FOR m IN ([1], [2], [3])
+) AS pvt
+ORDER BY category_name;
+GO
+
+-- 14.2. ROLLUP: итоги по статусам и способам оплаты.
+SELECT
+    status,
+    payment_method,
+    COUNT(*)          AS orders_count,
+    SUM(total_amount) AS total_sum
+FROM dbo.Orders
+GROUP BY ROLLUP(status, payment_method)
+ORDER BY status, payment_method;
+GO
+
+-- 14.3. CUBE: все комбинации измерений.
+SELECT
+    status,
+    payment_method,
+    COUNT(*)          AS orders_count,
+    SUM(total_amount) AS total_sum
+FROM dbo.Orders
+GROUP BY CUBE(status, payment_method)
+ORDER BY status, payment_method;
+GO
+
+-- 14.4. GROUPING SETS: только нужные итоги.
+SELECT
+    status,
+    payment_method,
+    COUNT(*)          AS orders_count,
+    SUM(total_amount) AS total_sum
+FROM dbo.Orders
+GROUP BY GROUPING SETS ((status), (payment_method), ())
+ORDER BY status, payment_method;
+GO
+
+-- 14.5. GROUPING(): пометка итоговых строк.
+SELECT
+    status,
+    payment_method,
+    GROUPING(status)         AS is_total_status,
+    GROUPING(payment_method) AS is_total_payment,
+    COUNT(*)                 AS orders_count,
+    SUM(total_amount)        AS total_sum
+FROM dbo.Orders
+GROUP BY CUBE(status, payment_method)
+ORDER BY is_total_status, status, is_total_payment, payment_method;
+GO
+
+-- 14.6. UNPIVOT: обратное преобразование результата 14.1 в строки.
+SELECT
+    category_name,
+    CAST(month_no AS INT) AS month_no,
+    total_price
+FROM (
+    SELECT
+        category_name,
+        [1], [2], [3]
+    FROM (
+        SELECT
+            c.name              AS category_name,
+            MONTH(o.order_date) AS m,
+            oi.total_price
+        FROM dbo.Orders o
+        INNER JOIN dbo.Order_Items oi ON oi.order_id = o.id
+        INNER JOIN dbo.Products    p  ON p.id  = oi.product_id
+        INNER JOIN dbo.Categories  c  ON c.id  = p.category_id
+    ) AS src
+    PIVOT (
+        SUM(total_price) FOR m IN ([1], [2], [3])
+    ) AS pvt
+) AS p
+UNPIVOT (
+    total_price FOR month_no IN ([1], [2], [3])
+) AS u
+ORDER BY category_name, month_no;
+GO
+
+-- 14.7. PIVOT: количество заказов по клиентам и статусам.
+SELECT
+    customer_name,
+    [новый]      AS new_orders,
+    [подтвержден] AS confirmed_orders,
+    [собран]     AS assembled_orders,
+    [в доставке] AS shipping_orders,
+    [доставлен]  AS delivered_orders,
+    [отменен]    AS cancelled_orders
+FROM (
+    SELECT
+        c.first_name + N' ' + c.last_name AS customer_name,
+        o.status
+    FROM dbo.Customers c
+    INNER JOIN dbo.Orders o ON o.customer_id = c.id
+) AS src
+PIVOT (
+    COUNT(status) FOR status IN
+        ([новый], [подтвержден], [собран], [в доставке], [доставлен], [отменен])
+) AS pvt
+ORDER BY customer_name;
+GO
+
+-- 14.8. PIVOT с динамическим списком столбцов.
+DECLARE @cols NVARCHAR(MAX);
+DECLARE @sql  NVARCHAR(MAX);
+
+SELECT @cols = STRING_AGG(QUOTENAME(status), N',')
+               WITHIN GROUP (ORDER BY status)
+FROM (SELECT DISTINCT status FROM dbo.Orders) AS t;
+
+SET @sql = N'
+SELECT customer_name, ' + @cols + N'
+FROM (
+    SELECT
+        c.first_name + N'' '' + c.last_name AS customer_name,
+        o.status
+    FROM dbo.Customers c
+    INNER JOIN dbo.Orders o ON o.customer_id = c.id
+) AS src
+PIVOT (
+    COUNT(status) FOR status IN (' + @cols + N')
+) AS pvt
+ORDER BY customer_name;';
+
+EXEC sp_executesql @sql;
+GO
+
+-- 14.9. ROLLUP: выручка по категориям и товарам.
+SELECT
+    c.name            AS category_name,
+    p.name            AS product_name,
+    SUM(oi.total_price) AS revenue
+FROM dbo.Order_Items oi
+INNER JOIN dbo.Products   p ON p.id = oi.product_id
+INNER JOIN dbo.Categories c ON c.id = p.category_id
+GROUP BY ROLLUP(c.name, p.name)
+ORDER BY c.name, p.name;
+GO
+
+-- 14.10. CUBE: продажи по категориям и способам оплаты.
+SELECT
+    c.name              AS category_name,
+    o.payment_method,
+    COUNT(DISTINCT o.id) AS orders_count,
+    SUM(oi.total_price)  AS revenue
+FROM dbo.Orders o
+INNER JOIN dbo.Order_Items oi ON oi.order_id = o.id
+INNER JOIN dbo.Products    p  ON p.id = oi.product_id
+INNER JOIN dbo.Categories  c  ON c.id = p.category_id
+GROUP BY CUBE(c.name, o.payment_method)
+ORDER BY c.name, o.payment_method;
+GO
+
+-- 14.11. GROUPING SETS: итоги по месяцам и категориям.
+SELECT
+    MONTH(o.order_date) AS order_month,
+    c.name              AS category_name,
+    SUM(oi.total_price) AS revenue
+FROM dbo.Orders o
+INNER JOIN dbo.Order_Items oi ON oi.order_id = o.id
+INNER JOIN dbo.Products    p  ON p.id = oi.product_id
+INNER JOIN dbo.Categories  c  ON c.id = p.category_id
+GROUP BY GROUPING SETS ((MONTH(o.order_date)), (c.name), ())
+ORDER BY order_month, category_name;
+GO
+
+-- 14.12. Отчёт «Воронка заказов».
+SELECT
+    status,
+    COUNT(*) AS orders_count,
+    CAST(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER () AS DECIMAL(5,2)) AS pct_of_total
+FROM dbo.Orders
+GROUP BY status
+ORDER BY orders_count DESC;
+GO
+
+-- 14.13. Отчёт «ABC-анализ товаров» (80 / 15 / 5 %).
+WITH ProductRevenue AS (
+    SELECT
+        p.id,
+        p.name,
+        SUM(oi.total_price) AS revenue
+    FROM dbo.Order_Items oi
+    INNER JOIN dbo.Products p ON p.id = oi.product_id
+    GROUP BY p.id, p.name
+),
+Cumulative AS (
+    SELECT
+        id,
+        name,
+        revenue,
+        SUM(revenue) OVER (ORDER BY revenue DESC
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_revenue,
+        SUM(revenue) OVER () AS total_revenue
+    FROM ProductRevenue
+)
+SELECT
+    id,
+    name,
+    revenue,
+    CAST(cum_revenue * 100.0 / NULLIF(total_revenue, 0) AS DECIMAL(6,2)) AS cumulative_pct,
+    CASE
+        WHEN cum_revenue * 100.0 / NULLIF(total_revenue, 0) <= 80 THEN 'A'
+        WHEN cum_revenue * 100.0 / NULLIF(total_revenue, 0) <= 95 THEN 'B'
+        ELSE 'C'
+    END AS abc_class
+FROM Cumulative
+ORDER BY revenue DESC;
+GO
+
+-- 14.14. Отчёт «Когортный анализ клиентов».
+--      Строки — месяц регистрации, столбцы — количество заказов,
+--      значения — число клиентов в когорте.
+WITH CustomerCohort AS (
+    SELECT
+        c.id,
+        FORMAT(c.registration_date, 'yyyy-MM') AS registration_month,
+        COUNT(o.id) AS orders_count
+    FROM dbo.Customers c
+    LEFT JOIN dbo.Orders o ON o.customer_id = c.id
+    GROUP BY c.id, FORMAT(c.registration_date, 'yyyy-MM')
+)
+SELECT
+    registration_month,
+    [0] AS orders_0,
+    [1] AS orders_1,
+    [2] AS orders_2,
+    [3] AS orders_3
+FROM (
+    SELECT id, registration_month, orders_count FROM CustomerCohort
+) AS src
+PIVOT (
+    COUNT(id) FOR orders_count IN ([0], [1], [2], [3])
+) AS pvt
+ORDER BY registration_month;
+GO
+
+-- 14.15. Итоговый дашборд: процедура с несколькими наборами результатов.
+CREATE OR ALTER PROCEDURE dbo.sp_Dashboard
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- 1. Воронка заказов
+    SELECT
+        status,
+        COUNT(*) AS orders_count,
+        CAST(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER () AS DECIMAL(5,2)) AS pct_of_total
+    FROM dbo.Orders
+    GROUP BY status
+    ORDER BY orders_count DESC;
+
+    -- 2. Продажи по категориям
+    SELECT
+        c.name              AS category_name,
+        SUM(oi.total_price) AS revenue
+    FROM dbo.Order_Items oi
+    INNER JOIN dbo.Products   p ON p.id = oi.product_id
+    INNER JOIN dbo.Categories c ON c.id = p.category_id
+    GROUP BY c.name
+    ORDER BY revenue DESC;
+
+    -- 3. Товары с остатком ниже минимума
+    SELECT
+        p.name,
+        w.quantity,
+        w.min_stock_level
+    FROM dbo.Warehouse w
+    INNER JOIN dbo.Products p ON p.id = w.product_id
+    WHERE w.quantity < w.min_stock_level
+    ORDER BY p.name;
+
+    -- 4. Продажи по месяцам (PIVOT)
+    SELECT
+        category_name, [1] AS Jan, [2] AS Feb, [3] AS Mar
+    FROM (
+        SELECT
+            c.name              AS category_name,
+            MONTH(o.order_date) AS m,
+            oi.total_price
+        FROM dbo.Orders o
+        INNER JOIN dbo.Order_Items oi ON oi.order_id = o.id
+        INNER JOIN dbo.Products    p  ON p.id = oi.product_id
+        INNER JOIN dbo.Categories  c  ON c.id = p.category_id
+    ) AS src
+    PIVOT (SUM(total_price) FOR m IN ([1], [2], [3])) AS pvt
+    ORDER BY category_name;
+END;
+GO
+
+EXEC dbo.sp_Dashboard;
+GO
+
+-- ============================================================================
+-- ЗАНЯТИЕ 15. Экспорт/импорт, XML/JSON, комплексный проект
+-- ============================================================================
+
+-- 15.1. Экспорт в JSON.
+SELECT id, name, price, category_id
+FROM dbo.Products
+FOR JSON PATH, ROOT('products');
+GO
+
+-- 15.2. Импорт JSON через OPENJSON.
+DECLARE @json NVARCHAR(MAX) = N'[{"id":1,"name":"Тест","price":1000}]';
+
+SELECT *
+FROM OPENJSON(@json)
+WITH (
+    id    INT           '$.id',
+    name  VARCHAR(200)  '$.name',
+    price DECIMAL(10,2) '$.price'
+);
+GO
+
+-- 15.3. BULK INSERT из CSV.
+--      Файл должен быть доступен сервисной учётной записи SQL Server.
+--      Windows: C:\temp\products.csv ; Linux: /tmp/products.csv
+--      Формат файла: sku,name,category_id,price,cost_price
+--      (warranty_months, is_active, created_at заполняются значениями по умолчанию).
+BEGIN TRY
+    -- Ошибка BULK INSERT об отсутствии файла возникает на этапе компиляции
+    -- и не перехватывается TRY/CATCH, поэтому сначала проверяем файл.
+    IF EXISTS (SELECT 1 FROM sys.dm_os_file_exists('/tmp/products.csv') WHERE file_exists = 1)
+    BEGIN
+        -- BULK INSERT не принимает список столбцов после имени таблицы,
+        -- поэтому сначала грузим CSV в промежуточную таблицу-приёмник.
+        IF OBJECT_ID(N'dbo.ProductImportStage', N'U') IS NOT NULL
+            DROP TABLE dbo.ProductImportStage;
+
+        CREATE TABLE dbo.ProductImportStage (
+            sku         VARCHAR(50),
+            name        NVARCHAR(200),
+            category_id INT,
+            price       DECIMAL(10,2),
+            cost_price  DECIMAL(10,2)
+        );
+
+        BULK INSERT dbo.ProductImportStage
+        FROM '/tmp/products.csv'
+        WITH (
+            FORMAT = 'CSV',
+            FIRSTROW = 2,
+            FIELDTERMINATOR = ',',
+            ROWTERMINATOR = '\n',
+            TABLOCK
+        );
+
+        INSERT INTO dbo.Products (sku, name, category_id, price, cost_price)
+        SELECT sku, name, category_id, price, cost_price
+        FROM dbo.ProductImportStage;
+
+        DROP TABLE dbo.ProductImportStage;
+        SELECT N'Импорт из CSV выполнен' AS result;
+    END
+    ELSE
+        SELECT N'Файл /tmp/products.csv не найден — BULK INSERT пропущен. Подготовьте файл по формату из комментария.' AS result;
+END TRY
+BEGIN CATCH
+    IF OBJECT_ID(N'dbo.ProductImportStage', N'U') IS NOT NULL
+        DROP TABLE dbo.ProductImportStage;
+    SELECT ERROR_MESSAGE() AS result;
+END CATCH;
+GO
+
+-- 15.4. FOR XML: экспорт заказов с позициями.
+SELECT
+    o.id,
+    o.order_number,
+    o.total_amount,
+    (
+        SELECT
+            p.name           AS [@name],
+            oi.quantity      AS [@qty],
+            oi.total_price   AS [@total]
+        FROM dbo.Order_Items oi
+        INNER JOIN dbo.Products p ON p.id = oi.product_id
+        WHERE oi.order_id = o.id
+        FOR XML PATH('item'), TYPE
+    ) AS items
+FROM dbo.Orders o
+FOR XML PATH('order'), ROOT('orders');
+GO
+
+-- 15.5. JSON_VALUE и JSON_QUERY.
+DECLARE @json2 NVARCHAR(MAX) =
+    N'{"id":1,"name":"Диван","details":{"color":"серый","material":"ткань"}}';
+
+SELECT
+    JSON_VALUE(@json2, '$.name')          AS product_name,
+    JSON_VALUE(@json2, '$.details.color') AS color,
+    JSON_QUERY(@json2, '$.details')       AS details_object;
+GO
+
+-- 15.6. bcp (командная строка). Пример экспорта Products в текстовый файл:
+--      bcp FurnitureStore.dbo.Products out C:\temp\products.bcp -c -T -S 127.0.0.1
+--      Параметры: out — экспорт, -c — символьный режим, -T — доверенное
+--      подключение (Windows-аутентификация), -S — сервер.
+--      Импорт: bcp FurnitureStore.dbo.Products in C:\temp\products.bcp -c -T -S 127.0.0.1
+GO
+
+-- 15.7. OPENROWSET с Excel (требуется провайдер ACE OLEDB).
+--      Включение ad hoc-запросов:
+--      EXEC sp_configure 'show advanced options', 1; RECONFIGURE;
+--      EXEC sp_configure 'Ad Hoc Distributed Queries', 1; RECONFIGURE;
+--
+--      SELECT *
+--      FROM OPENROWSET(
+--          'Microsoft.ACE.OLEDB.12.0',
+--          'Excel 12.0;Database=C:\temp\products.xlsx;HDR=YES',
+--          'SELECT * FROM [Sheet1$]');
+--
+--      HDR=YES означает, что первая строка содержит имена столбцов.
+GO
+
+-- 15.8. Экспорт отчёта в CSV через sqlcmd (командная строка).
+--      sqlcmd -S 127.0.0.1 -U sa -d FurnitureStore -s "," -o report.csv -Q ^
+--        "SELECT c.name AS category, SUM(oi.total_price) AS revenue ^
+--         FROM dbo.Order_Items oi ^
+--         JOIN dbo.Products p ON p.id = oi.product_id ^
+--         JOIN dbo.Categories c ON c.id = p.category_id ^
+--         GROUP BY c.name ORDER BY revenue DESC"
+--      Ключ -s задаёт разделитель столбцов, -o — файл результата, -Q — запрос.
+GO
+
+-- ----------------------------------------------------------------------------
+-- 15.9. Комплексный проект: аналитическая подсистема мебельного магазина.
+-- ----------------------------------------------------------------------------
+
+-- 15.9.1. Представление: продажи по категориям.
+CREATE OR ALTER VIEW dbo.vw_SalesByCategory
+AS
+SELECT
+    c.id                          AS category_id,
+    c.name                        AS category_name,
+    COUNT(DISTINCT oi.order_id)   AS orders_count,
+    SUM(oi.quantity)              AS units_sold,
+    SUM(oi.total_price)           AS revenue
+FROM dbo.Order_Items oi
+INNER JOIN dbo.Products   p ON p.id = oi.product_id
+INNER JOIN dbo.Categories c ON c.id = p.category_id
+GROUP BY c.id, c.name;
+GO
+
+-- 15.9.2. Представление: топ клиентов по сумме покупок.
+CREATE OR ALTER VIEW dbo.vw_TopCustomers
+AS
+SELECT TOP (100)
+    c.id,
+    c.first_name + N' ' + c.last_name AS customer_name,
+    c.email,
+    COUNT(o.id)                       AS orders_count,
+    ISNULL(SUM(o.total_amount), 0)    AS total_spent
+FROM dbo.Customers c
+LEFT JOIN dbo.Orders o ON o.customer_id = c.id
+GROUP BY c.id, c.first_name, c.last_name, c.email
+ORDER BY total_spent DESC;
+GO
+
+-- 15.9.3. Представление: товары с остатком ниже минимального.
+CREATE OR ALTER VIEW dbo.vw_StockAlerts
+AS
+SELECT
+    p.id,
+    p.name,
+    w.quantity,
+    w.min_stock_level,
+    w.location
+FROM dbo.Warehouse w
+INNER JOIN dbo.Products p ON p.id = w.product_id
+WHERE w.quantity < w.min_stock_level;
+GO
+
+-- 15.9.4. Функция: скидка в зависимости от суммы.
+CREATE OR ALTER FUNCTION dbo.fn_Discount(@Amount DECIMAL(12,2))
+RETURNS DECIMAL(5,2)
+AS
+BEGIN
+    RETURN CASE
+        WHEN @Amount >= 100000 THEN 10.00
+        WHEN @Amount >= 50000  THEN 7.00
+        WHEN @Amount >= 20000  THEN 5.00
+        ELSE 0.00
+    END;
+END;
+GO
+
+-- 15.9.5. Процедура: месячный отчёт.
+CREATE OR ALTER PROCEDURE dbo.sp_MonthlyReport
+    @Year INT = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @Year IS NULL
+        SET @Year = YEAR(SYSDATETIME());
+
+    SELECT
+        YEAR(o.order_date)  AS [year],
+        MONTH(o.order_date) AS [month],
+        COUNT(DISTINCT o.id) AS orders_count,
+        SUM(oi.total_price)  AS revenue
+    FROM dbo.Orders o
+    INNER JOIN dbo.Order_Items oi ON oi.order_id = o.id
+    WHERE YEAR(o.order_date) = @Year
+    GROUP BY YEAR(o.order_date), MONTH(o.order_date)
+    ORDER BY [month];
+END;
+GO
+
+-- 15.9.6. Процедура: отчёт по клиенту.
+CREATE OR ALTER PROCEDURE dbo.sp_CustomerReport
+    @CustomerId INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.Customers WHERE id = @CustomerId)
+        THROW 52001, N'Клиент не найден', 1;
+
+    SELECT
+        c.id,
+        c.first_name + N' ' + c.last_name AS customer_name,
+        c.email,
+        c.loyalty_points,
+        COUNT(o.id)                    AS orders_count,
+        ISNULL(SUM(o.total_amount), 0) AS total_spent
+    FROM dbo.Customers c
+    LEFT JOIN dbo.Orders o ON o.customer_id = c.id
+    WHERE c.id = @CustomerId
+    GROUP BY c.id, c.first_name, c.last_name, c.email, c.loyalty_points;
+
+    SELECT
+        o.order_number,
+        o.order_date,
+        o.status,
+        o.total_amount
+    FROM dbo.Orders o
+    WHERE o.customer_id = @CustomerId
+    ORDER BY o.order_date;
+END;
+GO
+
+-- 15.9.7. Отчёт с PIVOT: продажи по месяцам и категориям.
+CREATE OR ALTER VIEW dbo.vw_SalesByMonth
+AS
+SELECT
+    category_name,
+    [1]  AS Jan, [2]  AS Feb, [3]  AS Mar, [4]  AS Apr,
+    [5]  AS May, [6]  AS Jun, [7]  AS Jul, [8]  AS Aug,
+    [9]  AS Sep, [10] AS Oct, [11] AS Nov, [12] AS Dec
+FROM (
+    SELECT
+        c.name              AS category_name,
+        MONTH(o.order_date) AS m,
+        oi.total_price
+    FROM dbo.Orders o
+    INNER JOIN dbo.Order_Items oi ON oi.order_id = o.id
+    INNER JOIN dbo.Products    p  ON p.id = oi.product_id
+    INNER JOIN dbo.Categories  c  ON c.id = p.category_id
+) AS src
+PIVOT (
+    SUM(total_price) FOR m IN
+        ([1], [2], [3], [4], [5], [6], [7], [8], [9], [10], [11], [12])
+) AS pvt;
+GO
+
+-- 15.9.8. Триггер аудита изменений Orders — dbo.trg_Orders_Audit,
+--         создан в задании 10.15 (таблица dbo.AuditLog).
+
+-- 15.9.9. Разграничение прав для трёх ролей (роли созданы в 13.15).
+GRANT SELECT ON dbo.vw_SalesByCategory TO manager_role;
+GRANT SELECT ON dbo.vw_TopCustomers    TO manager_role;
+GRANT SELECT ON dbo.vw_SalesByMonth    TO manager_role;
+GRANT EXECUTE ON dbo.sp_MonthlyReport  TO manager_role;
+GRANT EXECUTE ON dbo.sp_CustomerReport TO manager_role;
+
+GRANT SELECT ON dbo.vw_StockAlerts TO warehouse_role;
+GRANT SELECT ON dbo.vw_StockAlerts TO courier_role;
+GO
+
+-- Демонстрация объектов проекта.
+SELECT * FROM dbo.vw_SalesByCategory ORDER BY revenue DESC;
+SELECT * FROM dbo.vw_TopCustomers ORDER BY total_spent DESC;
+SELECT * FROM dbo.vw_StockAlerts;
+SELECT * FROM dbo.vw_SalesByMonth;
+SELECT dbo.fn_Discount(120000) AS discount_120k;
+EXEC dbo.sp_MonthlyReport @Year = 2024;
+EXEC dbo.sp_CustomerReport @CustomerId = 1;
+GO
+
+-- 15.10. Документирование проекта.
+--      Схема: dbo (базовые таблицы) + sales (представление после задания 13.8).
+--      Базовые таблицы: Categories, Customers, Suppliers, Users, Promotions,
+--      Products, Product_Images, Warehouse, Orders, Order_Items, Shipments,
+--      Shipment_Items, Employees, Deliveries, Reviews, Promotion_Products.
+--      Объекты проекта:
+--        * vw_SalesByCategory  — выручка и количество продаж по категориям;
+--        * vw_TopCustomers     — рейтинг клиентов по сумме покупок;
+--        * vw_StockAlerts      — товары с остатком ниже минимума;
+--        * vw_SalesByMonth     — PIVOT-отчёт продаж по месяцам;
+--        * fn_Discount         — расчёт скидки по сумме;
+--        * sp_MonthlyReport    — месячная сводка продаж;
+--        * sp_CustomerReport   — карточка клиента и его заказы;
+--        * trg_Orders_Audit    — аудит INSERT/UPDATE/DELETE по Orders.
+--      Права: manager_role — чтение отчётов и заказов/клиентов, изменение
+--      заказов; warehouse_role — склад и товары; courier_role — доставки.
+--      Сценарии: менеджер строит отчёты и оформляет заказы; кладовщик
+--      контролирует остатки; курьер обновляет статусы доставки.
+GO
+
+-- 15.11. Тестирование: 10 тест-кейсов.
+--      ТК-01 (позитивный): vw_SalesByCategory возвращает строки — ОК.
+--      ТК-02 (позитивный): fn_Discount(120000) = 10.00 — ОК.
+--      ТК-03 (позитивный): sp_MonthlyReport(2024) возвращает отчёт — ОК.
+--      ТК-04 (позитивный): sp_CustomerReport(1) возвращает карточку — ОК.
+--      ТК-05 (негативный): sp_CustomerReport(999999) -> ошибка «Клиент не найден».
+--      ТК-06 (негативный): UPDATE Products SET price = -100 -> откат (триггер 10.2).
+--      ТК-07 (негативный): повторный отзыв клиента -> откат (триггер 10.10).
+--      ТК-08 (негативный): удаление категории с товарами -> ошибка (10.5).
+--      ТК-09 (негативный): остаток Warehouse < 0 -> откат (10.7).
+--      ТК-10 (негативный): SafeSearchProducts с NULL -> ошибка валидации (12.15).
+
+-- Автоматические проверки (должны пройти без ошибок):
+IF NOT EXISTS (SELECT 1 FROM dbo.vw_SalesByCategory)
+    THROW 52002, N'ТК-01: представление vw_SalesByCategory пусто', 1;
+
+IF dbo.fn_Discount(120000) <> 10.00
+    THROW 52003, N'ТК-02: неверная скидка', 1;
+
+SELECT N'Автоматические тесты ТК-01 и ТК-02 пройдены' AS result;
+GO
+
+-- 15.12. Оптимизация.
+--      Анализ планов процедур удобно делать через «Include Actual Execution
+--      Plan» и SET STATISTICS IO/TIME. Для отчётов проекта предложены:
+--        * IX_Orders_OrderDate (Orders.order_date) — фильтры по периоду;
+--        * IX_OrderItems_OrderId (Order_Items.order_id) INCLUDE (product_id,total_price);
+--        * IX_Products_CategoryId (Products.category_id) INCLUDE (name, price);
+--        * IX_Warehouse_ProductId (Warehouse.product_id).
+--      Для vw_SalesByCategory помогает покрывающий индекс на Order_Items
+--      и соединение по первичным ключам Products/Categories.
+GO
+
+-- 15.13. Резервное копирование.
+--       Windows: C:\temp\FurnitureStore.bak ; Linux: /var/opt/mssql/data/...
+BEGIN TRY
+    BACKUP DATABASE FurnitureStore
+    TO DISK = N'/var/opt/mssql/data/FurnitureStore.bak'
+    WITH INIT, FORMAT, NAME = N'FurnitureStore-Full Backup';
+    SELECT N'Резервная копия создана' AS result;
+END TRY
+BEGIN CATCH
+    SELECT ERROR_MESSAGE() AS result;
+END CATCH;
+GO
+
+-- 15.14. Восстановление.
+--      Полное восстановление:
+--      RESTORE DATABASE FurnitureStore
+--      FROM DISK = N'C:\temp\FurnitureStore.bak'
+--      WITH REPLACE, RECOVERY;
+--
+--      WITH RECOVERY — завершает восстановление, БД становится доступной.
+--      WITH NORECOVERY — оставляет БД в восстанавливаемом состоянии, чтобы
+--      затем применить следующие файлы журнала (цепочка RESTORE LOG).
+--      Восстановление копии под другим именем требует MOVE ... TO ...
+--      для файлов данных и журнала.
+GO
+
+-- 15.15. Защита проекта.
+--      Демонстрация: выполнить запросы 15.9 (объекты проекта), показать
+--      результаты vw_SalesByCategory, vw_TopCustomers, vw_SalesByMonth,
+--      sp_MonthlyReport, sp_CustomerReport, работу триггера аудита.
+--      Подготовить ответы на 5 вопросов преподавателя, например:
+--      1) Чем представление отличается от таблицы?
+--      2) Зачем нужен триггер в проекте и какие у него накладные расходы?
+--      3) Как разграничены права трёх ролей?
+--      4) Как строится PIVOT-отчёт по месяцам?
+--      5) Как восстановить БД из резервной копии и что делает NORECOVERY?
+GO
