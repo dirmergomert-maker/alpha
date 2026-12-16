@@ -1,0 +1,748 @@
+-- 1.1
+create view dbo.vw_ActiveProducts as
+select
+    p.id,
+    p.name as product_name,
+    p.price,
+    p.weight,
+    c.name as category_name
+from dbo.Products p
+inner join dbo.Categories c on p.category_id = c.id
+where p.is_active = 1;
+
+-- 1.2
+select product_name, price, category_name
+from dbo.vw_ActiveProducts
+where price > 30000
+order by price desc;
+
+-- 1.3
+create or alter view dbo.vw_CategoryStats as
+select
+    c.id as category_id,
+    c.name as category_name,
+    count(p.id) as products_count,
+    avg(p.price) as avg_price,
+    min(p.price) as min_price,
+    max(p.price) as max_price
+from dbo.Categories c
+left join dbo.Products p on c.id = p.category_id
+group by c.id, c.name;
+
+select * from dbo.vw_CategoryStats order by products_count desc;
+
+-- 1.4
+create or alter view dbo.vw_OrdersWithCustomers as
+select
+    o.order_number,
+    o.order_date,
+    o.status,
+    o.total_amount,
+    c.first_name + ' ' + c.last_name as customer_name,
+    c.email
+from dbo.Orders o
+inner join dbo.Customers c on o.customer_id = c.id;
+
+select *
+from dbo.vw_OrdersWithCustomers
+where order_date >= '2024-03-01' and order_date < '2024-04-01'
+order by order_date;
+
+-- 1.5
+create or alter view dbo.vw_ProductsInStock as
+select
+    p.name as product_name,
+    c.name as category_name,
+    w.quantity,
+    w.location
+from dbo.Products p
+inner join dbo.Categories c on p.category_id = c.id
+inner join dbo.Warehouse w on p.id = w.product_id
+where w.quantity > 0;
+
+select *
+from dbo.vw_ProductsInStock
+order by quantity desc;
+
+-- 1.6
+create or alter view dbo.vw_ReviewsDetailed as
+select
+    p.name as product_name,
+    c.first_name + ' ' + c.last_name as customer_name,
+    r.rating,
+    r.comment
+from dbo.Reviews r
+inner join dbo.Products p on r.product_id = p.id
+inner join dbo.Customers c on r.customer_id = c.id;
+
+select *
+from dbo.vw_ReviewsDetailed
+where rating = 5;
+
+-- 1.7
+alter view dbo.vw_ActiveProducts as
+select
+    p.id,
+    p.name as product_name,
+    p.price,
+    p.weight,
+    c.name as category_name,
+    p.warranty_months,
+    p.color
+from dbo.Products p
+inner join dbo.Categories c on p.category_id = c.id
+where p.is_active = 1;
+
+select top 5 * from dbo.vw_ActiveProducts order by id;
+
+-- 1.8
+drop view dbo.vw_ReviewsDetailed;
+
+select top 1 * from dbo.vw_ReviewsDetailed;
+
+-- 1.9
+create view dbo.vw_ProductSales
+with schemabinding
+as
+select
+    p.id as product_id,
+    p.name as product_name,
+    sum(oi.quantity) as total_quantity,
+    sum(isnull(oi.total_price, 0)) as total_sales,
+    count_big(*) as cnt
+from dbo.Products p
+inner join dbo.Order_Items oi on p.id = oi.product_id
+group by p.id, p.name;
+
+create unique clustered index ix_vw_ProductSales
+on dbo.vw_ProductSales (product_id);
+
+select top 5 * from dbo.vw_ProductSales order by total_sales desc;
+
+-- 1.10
+create or alter view dbo.vw_CustomersPublic as
+select
+    id,
+    first_name,
+    last_name,
+    email
+from dbo.Customers;
+
+select top 5 * from dbo.vw_CustomersPublic order by id;
+
+-- 2.1
+create or alter procedure dbo.sp_GetProductsByCategory
+    @category_id int
+as
+begin
+    set nocount on;
+    select
+        p.id,
+        p.name,
+        p.price,
+        p.is_active
+    from dbo.Products p
+    where p.category_id = @category_id
+    order by p.price desc;
+end;
+
+exec dbo.sp_GetProductsByCategory @category_id = 1;
+
+-- 2.2
+create or alter procedure dbo.sp_CountProductsInCategory
+    @category_id int,
+    @count int output
+as
+begin
+    set nocount on;
+    select @count = count(*)
+    from dbo.Products
+    where category_id = @category_id;
+end;
+
+declare @cnt int;
+exec dbo.sp_CountProductsInCategory @category_id = 1, @count = @cnt output;
+select @cnt as products_count;
+
+-- 2.3
+create or alter procedure dbo.sp_GetCustomerOrders
+    @customer_id int
+as
+begin
+    set nocount on;
+    if not exists (select 1 from dbo.Customers where id = @customer_id)
+    begin
+        raiserror(n'Клиент с id = %d не найден', 16, 1, @customer_id);
+        return;
+    end;
+
+    select
+        o.order_number,
+        o.order_date,
+        o.status,
+        o.total_amount
+    from dbo.Orders o
+    where o.customer_id = @customer_id
+    order by o.order_date desc;
+end;
+
+exec dbo.sp_GetCustomerOrders @customer_id = 1;
+exec dbo.sp_GetCustomerOrders @customer_id = 99999;
+
+-- 2.4
+create or alter procedure dbo.sp_CreateOrder
+    @customer_id int,
+    @product_id int,
+    @quantity int
+as
+begin
+    set nocount on;
+    begin try
+        begin tran;
+
+        declare @stock int;
+        declare @price decimal(10,2);
+        declare @order_id int;
+        declare @order_number nvarchar(20);
+
+        select @stock = w.quantity
+        from dbo.Warehouse w
+        where w.product_id = @product_id;
+
+        if @stock is null
+        begin
+            raiserror(n'Товар с id = %d не найден на складе', 16, 1, @product_id);
+        end;
+
+        if @stock < @quantity
+        begin
+            raiserror(n'Недостаточно товара на складе. Доступно: %d', 16, 1, @stock);
+        end;
+
+        select @price = p.price
+        from dbo.Products p
+        where p.id = @product_id and p.is_active = 1;
+
+        if @price is null
+        begin
+            raiserror(n'Товар с id = %d не найден или неактивен', 16, 1, @product_id);
+        end;
+
+        set @order_number = n'ORD-' + format(getdate(), 'yyyyMMddHHmmss');
+
+        insert into dbo.Orders (order_number, customer_id, order_date, status, total_amount, payment_method, payment_status)
+        values (@order_number, @customer_id, getdate(), n'новый', @price * @quantity, n'карта', n'не оплачен');
+
+        set @order_id = scope_identity();
+
+        insert into dbo.Order_Items (order_id, product_id, quantity, unit_price, discount_percent, total_price)
+        values (@order_id, @product_id, @quantity, @price, 0, @price * @quantity);
+
+        update dbo.Warehouse
+        set quantity = quantity - @quantity
+        where product_id = @product_id;
+
+        commit tran;
+
+        select @order_id as created_order_id, @order_number as order_number, (@price * @quantity) as total_amount;
+    end try
+    begin catch
+        if @@trancount > 0
+            rollback tran;
+        declare @msg nvarchar(4000) = error_message();
+        throw 50001, @msg, 1;
+    end catch
+end;
+
+begin tran;
+declare @before int = (select quantity from dbo.Warehouse where product_id = 3);
+exec dbo.sp_CreateOrder @customer_id = 1, @product_id = 3, @quantity = 2;
+select @before as qty_before, quantity as qty_after from dbo.Warehouse where product_id = 3;
+rollback tran;
+
+begin tran;
+exec dbo.sp_CreateOrder @customer_id = 1, @product_id = 3, @quantity = 999999;
+rollback tran;
+
+-- 2.5
+create or alter procedure dbo.sp_GetOrdersByStatus
+    @status nvarchar(50) = n'новый'
+as
+begin
+    set nocount on;
+    select
+        o.id,
+        o.order_number,
+        o.order_date,
+        o.status,
+        o.total_amount,
+        o.customer_id
+    from dbo.Orders o
+    where o.status = @status
+    order by o.order_date desc;
+end;
+
+exec dbo.sp_GetOrdersByStatus;
+exec dbo.sp_GetOrdersByStatus @status = n'подтвержден';
+
+-- 2.6
+create or alter procedure dbo.sp_UpdateProductPrice
+    @product_id int,
+    @new_price decimal(10,2)
+as
+begin
+    set nocount on;
+
+    if @new_price <= 0
+    begin
+        raiserror(n'Цена должна быть больше 0', 16, 1);
+        return;
+    end;
+
+    if not exists (select 1 from dbo.Products where id = @product_id)
+    begin
+        raiserror(n'Товар с id = %d не найден', 16, 1, @product_id);
+        return;
+    end;
+
+    if exists (select 1 from dbo.Products where id = @product_id and @new_price < cost_price)
+    begin
+        raiserror(n'Новая цена не может быть ниже себестоимости', 16, 1);
+        return;
+    end;
+
+    update dbo.Products
+    set price = @new_price
+    where id = @product_id;
+
+    select id, name, cost_price, price
+    from dbo.Products
+    where id = @product_id;
+end;
+
+begin tran;
+exec dbo.sp_UpdateProductPrice @product_id = 3, @new_price = 15000;
+rollback tran;
+
+begin tran;
+exec dbo.sp_UpdateProductPrice @product_id = 3, @new_price = 100;
+rollback tran;
+
+-- 2.7
+create or alter procedure dbo.sp_DeleteProduct
+    @product_id int
+as
+begin
+    set nocount on;
+    begin try
+        if exists (select 1 from dbo.Order_Items where product_id = @product_id)
+           or exists (select 1 from dbo.Shipment_Items where product_id = @product_id)
+        begin
+            raiserror(n'Товар используется в заказах/поставках', 16, 1);
+            return;
+        end;
+
+        if not exists (select 1 from dbo.Products where id = @product_id)
+        begin
+            raiserror(n'Товар с id = %d не найден', 16, 1, @product_id);
+            return;
+        end;
+
+        begin tran;
+            delete from dbo.Product_Images where product_id = @product_id;
+            delete from dbo.Warehouse where product_id = @product_id;
+            delete from dbo.Reviews where product_id = @product_id;
+            delete from dbo.Promotion_Products where product_id = @product_id;
+            delete from dbo.Products where id = @product_id;
+        commit tran;
+
+        select @product_id as deleted_product_id;
+    end try
+    begin catch
+        if @@trancount > 0
+            rollback tran;
+        declare @msg nvarchar(4000) = error_message();
+        throw 50002, @msg, 1;
+    end catch
+end;
+
+exec dbo.sp_DeleteProduct @product_id = 1;
+
+-- 2.8
+create or alter procedure dbo.sp_RevenueByCategory
+    @start_date date,
+    @end_date date
+as
+begin
+    set nocount on;
+    select
+        c.name as category_name,
+        sum(oi.quantity) as total_quantity,
+        sum(oi.total_price) as total_sales
+    from dbo.Order_Items oi
+    inner join dbo.Orders o on oi.order_id = o.id
+    inner join dbo.Products p on oi.product_id = p.id
+    inner join dbo.Categories c on p.category_id = c.id
+    where cast(o.order_date as date) between @start_date and @end_date
+    group by c.id, c.name
+    order by total_sales desc;
+end;
+
+exec dbo.sp_RevenueByCategory @start_date = '2024-03-01', @end_date = '2024-03-31';
+
+-- 2.9
+create or alter procedure dbo.sp_GetProductsByCategory
+    @category_id int
+as
+begin
+    set nocount on;
+    select
+        p.id,
+        p.name,
+        p.price,
+        p.is_active,
+        p.weight,
+        p.color
+    from dbo.Products p
+    where p.category_id = @category_id
+    order by p.price desc;
+end;
+
+exec dbo.sp_GetProductsByCategory @category_id = 1;
+
+drop procedure dbo.sp_CountProductsInCategory;
+
+-- 2.10
+create or alter procedure dbo.sp_SearchProducts
+    @name_part nvarchar(100) = null,
+    @min_price decimal(10,2) = null,
+    @max_price decimal(10,2) = null
+as
+begin
+    set nocount on;
+
+    declare @sql nvarchar(max);
+    declare @params nvarchar(max);
+
+    set @sql = n'
+        select
+            p.id,
+            p.name,
+            p.price,
+            p.color,
+            p.is_active
+        from dbo.Products p
+        where 1 = 1';
+
+    if @name_part is not null
+        set @sql = @sql + n' and p.name like n''%'' + @name_part + n''%''';
+
+    if @min_price is not null
+        set @sql = @sql + n' and p.price >= @min_price';
+
+    if @max_price is not null
+        set @sql = @sql + n' and p.price <= @max_price';
+
+    set @sql = @sql + n' order by p.price desc';
+
+    set @params = n'@name_part nvarchar(100), @min_price decimal(10,2), @max_price decimal(10,2)';
+
+    exec sp_executesql @sql, @params,
+        @name_part = @name_part,
+        @min_price = @min_price,
+        @max_price = @max_price;
+end;
+
+exec dbo.sp_SearchProducts @name_part = n'стол', @min_price = 5000, @max_price = 20000;
+
+-- 3.1
+create or alter function dbo.fn_GetDiscountedPrice
+(
+    @price decimal(10,2),
+    @discount_percent decimal(5,2)
+)
+returns decimal(10,2)
+as
+begin
+    return @price * (1 - @discount_percent / 100.0);
+end;
+
+select dbo.fn_GetDiscountedPrice(10000, 15) as discounted_price;
+
+-- 3.2
+select
+    id,
+    name,
+    price,
+    dbo.fn_GetDiscountedPrice(price, 10) as price_with_discount
+from dbo.Products
+where is_active = 1
+order by price desc;
+
+-- 3.3
+create or alter function dbo.fn_ProductsByCategory (@category_id int)
+returns table
+as
+return
+(
+    select
+        p.id,
+        p.name,
+        p.price,
+        p.is_active
+    from dbo.Products p
+    where p.category_id = @category_id
+);
+
+select * from dbo.fn_ProductsByCategory(1) order by price desc;
+
+-- 3.4
+create or alter function dbo.fn_CustomerSummary (@customer_id int)
+returns @result table
+(
+    customer_id int,
+    customer_name nvarchar(200),
+    orders_count int,
+    total_spent decimal(12,2),
+    avg_order decimal(12,2)
+)
+as
+begin
+    insert into @result
+    select
+        c.id,
+        c.first_name + ' ' + c.last_name,
+        count(o.id),
+        isnull(sum(o.total_amount), 0),
+        isnull(avg(o.total_amount), 0)
+    from dbo.Customers c
+    left join dbo.Orders o on c.id = o.customer_id
+    where c.id = @customer_id
+    group by c.id, c.first_name, c.last_name;
+
+    return;
+end;
+
+select * from dbo.fn_CustomerSummary(1);
+
+-- 3.5
+create or alter function dbo.fn_CustomerAge (@registration_date date)
+returns int
+as
+begin
+    declare @age int;
+    set @age = datediff(year, @registration_date, cast(getdate() as date));
+    if (month(@registration_date) > month(getdate()))
+        or (month(@registration_date) = month(getdate()) and day(@registration_date) > day(getdate()))
+        set @age = @age - 1;
+    return @age;
+end;
+
+select top 5
+    first_name + ' ' + last_name as customer_name,
+    registration_date,
+    dbo.fn_CustomerAge(registration_date) as customer_age_years
+from dbo.Customers
+order by id;
+
+-- 3.6
+create or alter function dbo.fn_OrderTotal (@order_id int)
+returns decimal(12,2)
+as
+begin
+    declare @total decimal(12,2);
+    select @total = sum(oi.total_price)
+    from dbo.Order_Items oi
+    where oi.order_id = @order_id;
+    return isnull(@total, 0);
+end;
+
+select top 10
+    o.order_number,
+    o.total_amount,
+    dbo.fn_OrderTotal(o.id) as calculated_total
+from dbo.Orders o
+order by o.id;
+
+-- 3.7
+create or alter function dbo.fn_ProductsInStock ()
+returns table
+as
+return
+(
+    select
+        p.name as product_name,
+        c.name as category_name,
+        w.quantity,
+        w.location
+    from dbo.Products p
+    inner join dbo.Categories c on p.category_id = c.id
+    inner join dbo.Warehouse w on p.id = w.product_id
+    where w.quantity > 0
+);
+
+select * from dbo.fn_ProductsInStock() where category_name = n'Кухонные модули' order by quantity desc;
+
+-- 3.8
+create or alter function dbo.fn_OrdersBetweenDates (@start_date date, @end_date date)
+returns table
+as
+return
+(
+    select
+        o.order_number,
+        o.order_date,
+        o.status,
+        o.total_amount
+    from dbo.Orders o
+    where cast(o.order_date as date) between @start_date and @end_date
+);
+
+select * from dbo.fn_OrdersBetweenDates('2024-03-01', '2024-03-31') order by order_date;
+
+-- 3.9
+select c.name as category_name, p.name as product_name, p.price
+from dbo.Categories c
+cross apply dbo.fn_ProductsByCategory(c.id) p
+order by c.name, p.price desc;
+
+select c.name as category_name, p.name as product_name, p.price
+from dbo.Categories c
+outer apply dbo.fn_ProductsByCategory(c.id) p
+order by c.name, p.price desc;
+
+-- 3.10
+set statistics io on;
+set statistics time on;
+
+select id, name, price
+from dbo.Products
+where dbo.fn_GetDiscountedPrice(price, 10) > 20000;
+
+select id, name, price
+from dbo.Products
+where price * 0.9 > 20000;
+
+set statistics io off;
+set statistics time off;
+
+-- 5.1
+create or alter view dbo.vw_SalesByCategory as
+select
+    c.id as category_id,
+    c.name as category_name,
+    sum(oi.quantity) as total_quantity_sold,
+    sum(oi.total_price) as total_sales
+from dbo.Order_Items oi
+inner join dbo.Products p on oi.product_id = p.id
+inner join dbo.Categories c on p.category_id = c.id
+group by c.id, c.name;
+
+select * from dbo.vw_SalesByCategory order by total_sales desc;
+
+-- 5.2
+create or alter procedure dbo.sp_TopCategories
+    @top_n int = 5
+as
+begin
+    set nocount on;
+    select top (@top_n)
+        category_id,
+        category_name,
+        total_quantity_sold,
+        total_sales
+    from dbo.vw_SalesByCategory
+    order by total_sales desc;
+end;
+
+exec dbo.sp_TopCategories;
+exec dbo.sp_TopCategories @top_n = 3;
+
+-- 5.3
+create or alter function dbo.fn_CategoryRevenue (@category_id int)
+returns decimal(12,2)
+as
+begin
+    declare @revenue decimal(12,2);
+    select @revenue = sum(oi.total_price)
+    from dbo.Order_Items oi
+    inner join dbo.Products p on oi.product_id = p.id
+    where p.category_id = @category_id;
+    return isnull(@revenue, 0);
+end;
+
+select dbo.fn_CategoryRevenue(1) as kitchen_revenue;
+
+-- контрольные вопросы (занятие 1)
+-- 1
+-- представление (view) — это виртуальная таблица, которая хранит только определение select-запроса, а не сами данные.
+-- данные физически остаются в базовых таблицах; при обращении к view субд выполняет сохраненный запрос.
+
+-- 2
+-- в create view нельзя использовать order by без top/offset, потому что представление по определению — это неупорядоченный набор строк (как таблица).
+-- порядок строк гарантируется только внешним запросом select ... from view order by ...
+
+-- 3
+-- schemabinding привязывает представление к схеме базовых таблиц: нельзя изменить/удалить столбцы и таблицы, от которых зависит view.
+-- для indexed view это обязательно, чтобы субд могла гарантировать корректность материализованных данных и поддерживать индекс.
+
+-- 4
+-- обновлять данные через представление можно, но с ограничениями: обычно только по одной базовой таблице, без group by/distinct/агрегатов/join (в большинстве случаев),
+-- должны быть доступны обязательные столбцы; для сложных view используют instead of trigger.
+
+-- 5
+-- при drop view само представление удаляется, данные в таблицах не затрагиваются.
+-- если от него зависят другие объекты (другие view/процедуры/функции), они могут стать нерабочими; безопасно удалять после проверки зависимостей.
+
+-- контрольные вопросы (занятие 2)
+-- 1
+-- хранимая процедура — именованный блок t-sql с параметрами, логикой, транзакциями и обработкой ошибок; может изменять данные.
+-- представление — сохраненный select-запрос, используется как виртуальная таблица и обычно служит для чтения/упрощения доступа.
+
+-- 2
+-- output-параметр возвращает значение из процедуры в переменную вызывающего кода.
+-- объявляется в процедуре как @p type output, а при вызове передается переменная с ключевым словом output.
+
+-- 3
+-- raiserror формирует сообщение об ошибке (можно с подстановкой параметров), часто используется с return/try...catch.
+-- throw (sql server 2012+) проще синтаксически, повторно выбрасывает ошибку в catch и завершает выполнение с ошибкой.
+
+-- 4
+-- set nocount on отключает сообщения вида "(n rows affected)", уменьшая лишний сетевой трафик и упрощая работу клиентов/приложений.
+
+-- 5
+-- динамический sql с конкатенацией опасен sql-инъекциями (злоумышленник может внедрить свой код).
+-- sp_executesql выполняет параметризованный запрос: значения передаются отдельно от текста sql, поэтому инъекция затруднена и план может переиспользоваться.
+
+-- контрольные вопросы (занятие 3)
+-- 1
+-- функция обязана возвращать значение (скаляр или таблицу), процедура — не обязана.
+-- функция может использоваться в select/where/join, процедура вызывается через exec.
+-- функция не может изменять данные и не поддерживает try...catch/транзакции в обычном смысле, процедура может.
+
+-- 2
+-- inline table-valued функция содержит один return (select ...) и по сути встраивается оптимизатором в запрос.
+-- multi-statement table-valued функция создает табличную переменную @result, заполняет ее несколькими операторами и возвращает; обычно медленнее.
+
+-- 3
+-- скалярная функция в where часто вызывается построчно, мешает оптимизатору использовать индексы и может приводить к плохому плану.
+
+-- 4
+-- в пользовательской функции нельзя выполнять insert/update/delete по обычным таблицам базы (кроме табличных переменных внутри multi-statement функции),
+-- потому что функция должна быть детерминированной по побочным эффектам в контексте запроса и безопасной для оптимизатора.
+
+-- 5
+-- cross apply применяет табличную функцию/подзапрос к каждой строке левой таблицы и возвращает только совпавшие строки (похоже на inner join по условию).
+-- outer apply возвращает строки левой таблицы даже если правая часть не дала строк (похоже на left join).
+
+-- отчет
+-- цель: освоить создание и использование представлений, хранимых процедур и пользовательских функций в бд FurnitureStore (sql server).
+-- среда: sql server (подключение @127.0.0.1, база FurnitureStore, схема dbo), доступ через mcp datagrip.
+-- выполнено: задания 1.1-1.10, 2.1-2.10, 3.1-3.10 и итоговое задание 5 (view + procedure + function) созданы и проверены запросами.
+-- замечания/корректировки:
+-- 1) в 1.3 и далее для удобства повторного запуска использован create or alter view (поддерживается sql server 2016+), что совместимо с целевой средой 2019/2022.
+-- 2) в 1.9 для indexed view добавлен count_big(*) в определение, так как для индексированного представления с group by требуется count_big(*).
+-- 3) в 2.4 первая версия процедуры завершилась ошибкой при тесте из-за конфликта check constraint на dbo.Orders.status (в сообщении об ошибке был конфликт проверки). причина: строковые литералы статуса/оплаты передавались без префикса N, что в текущей среде привело к проблеме интерпретации unicode-значений. исправлено добавлением n'' для строковых констант ('новый', 'карта', 'не оплачен' и др.); после исправления тест успешен (количество на складе уменьшилось в транзакции, затем rollback).
+-- 4) в 2.6/2.7/2.10 также использованы unicode-литералы n'' для корректной работы с кириллицей.
+-- 5) проверка 3.10 (set statistics io/time) выполнена; в текущем наборе данных (малый объем таблицы Products) ощутимой разницы по времени/чтениям не видно, но теоретически скалярная функция в where менее оптимальна, так как вызывается для каждой строки и может мешать использованию индекса.
+-- результат: все объекты созданы в базе FurnitureStore (dbo), тестовые вызовы выполнены; файл с запросами и контрольными вопросами сохранен.
